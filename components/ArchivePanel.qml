@@ -40,18 +40,34 @@ C.Popup {
   readonly property string selectedMember: count === 1 ? Object.keys(chosen)[0].slice(1) : ""
   readonly property bool canOpenInside: !!selectedMember && filtered.some(r => r.path === selectedMember && !r.folder && !r.special)
   readonly property bool extracting: mode === "extract" || pendingAction === "copy" || pendingAction === "move"
+  property string tarMode: ""
+  property var streamFormats: []
+  property string singleFileName: ""
+  property string suggestedStem: ""
+  readonly property string codec: format.currentText === "tar" && compression.currentIndex > 0 ? compression.currentText : ""
+  readonly property string archiveSuffix: "." + (browser.sevenFormats[format.currentText] || "7z") + (codec ? "." + browser.sevenFormats[codec] : "")
+  readonly property string outputName: {
+    const name = output.text.trim(), lower = name.toLowerCase()
+    if (streamFormats.includes(format.currentText) && name === singleFileName) return name + archiveSuffix
+    if (lower.endsWith(archiveSuffix)) return name
+    return name + (codec && lower.endsWith(".tar") ? archiveSuffix.slice(4) : archiveSuffix)
+  }
+  readonly property bool compressedTar: mode === "extract" && /\.(tar\.(gz|gzip|bz2|bzip2|xz|lz|lzma|zst|zstd)|tgz|tbz2?|txz|tzst|tlz)$/i.test(path)
+  readonly property bool choosingLayer: compressedTar && !tarMode
 
   function start(which, targets) {
     if (job) return
-    dropLayers(); logText = ""; extractThreads.value = 0
+    dropLayers(); logText = ""; tarMode = ""; extractThreads.value = 0
     mode = which; sources = targets.map(t => t.path); folder = ""; kind = ""; rows = []; filtered = []
     chosen = ({}); anchorIndex = -1; collision = null; pendingAction = ""; incoming = []; search.text = ""
     path = targets[0].path; destination.text = Model.dirname(path); message = ""; details = ""
-    format.currentIndex = Math.max(0, format.find("7z"))
+    singleFileName = targets.length === 1 && !targets[0].isDir && !targets[0].isLink ? targets[0].name || Model.basename(path) : ""
+    suggestedStem = Model.compressName(targets)
+    format.currentIndex = Math.max(0, format.find("7z")); compression.currentIndex = 0
     level.currentIndex = 0; method.currentIndex = 0; threads.value = 0
     password.clear(); repeatPassword.clear(); dictionary.currentIndex = 0; solid.currentIndex = 0
     hideNames.checked = false; aes.checked = false
-    output.text = Model.compressName(targets)
+    output.text = suggestedStem
     open()
     if (which === "view") reload()
   }
@@ -150,17 +166,19 @@ C.Popup {
     })
   }
   function transfer(move) {
+    if (choosingLayer) return
     const fields = { dest: destination.text, threads: extractThreads.value }
+    if (compressedTar) fields.tarMode = tarMode
     if (mode !== "extract") fields.members = Object.keys(chosen).map(k => k.slice(1))
     request(move ? "move" : "extract", fields, m => {
       browser.activePane().refresh()
-      const note = m.nothingExtracted ? "No files extracted" : m.sourceRetained ? "Copied readable files; source archive retained" : message || (move ? "Moved to " : "Extracted to ") + destination.text
+      const note = m.nothingExtracted ? "Nothing extracted to " + destination.text : m.sourceRetained ? "Copied readable files; source archive retained" : message || (move ? "Moved to " : mode === "view" ? "Copied to " : "Extracted to ") + destination.text
       if (m.errors && m.errors.length) return
       if (m.rewritten) { pendingAction = ""; dropLayers(); showFolder(""); browser.statusText = note; return }
       if (mode === "extract") {
         if (sources.length > 1) {
           const oldDir = Model.dirname(path)
-          sources = sources.slice(1); path = sources[0]
+          sources = sources.slice(1); path = sources[0]; tarMode = ""
           if (destination.text === oldDir) destination.text = Model.dirname(path)
           password.clear(); message = note
         } else {
@@ -209,12 +227,20 @@ C.Popup {
       RowLayout {
         C.Label { text: "Archive name" }
         C.TextField { id: output; Layout.fillWidth: true; placeholderText: "Archive" }
-        C.Label { text: "." + (panel.browser.sevenFormats[format.currentText] || "7z") }
+        C.Label { text: panel.outputName.slice(output.text.trim().length) }
       }
       GridLayout {
         columns: 2
         C.Label { text: "Archive format" }
-        C.ComboBox { id: format; model: Object.keys(panel.browser.sevenFormats); onCurrentTextChanged: method.currentIndex = 0 }
+        C.ComboBox { id: format; model: Object.keys(panel.browser.sevenFormats).filter(k => !!panel.singleFileName || !panel.streamFormats.includes(k))
+          onActivated: {
+            method.currentIndex = 0
+            if (output.text === panel.suggestedStem || output.text === panel.singleFileName)
+              output.text = panel.streamFormats.includes(currentText) ? panel.singleFileName : panel.suggestedStem
+          }
+        }
+        C.Label { visible: compression.visible; text: "TAR compression" }
+        C.ComboBox { id: compression; visible: format.currentText === "tar"; model: ["None"].concat(panel.streamFormats) }
         C.Label { text: "Compression level" }
         C.ComboBox { id: level; model: ["Default", "0 · Store", "1 · Fastest", "3 · Fast", "5 · Normal", "7 · Maximum", "9 · Ultra"] }
         C.Label { text: "Method" }
@@ -231,12 +257,12 @@ C.Popup {
         text: "Create archive"; enabled: !!format.currentText && !!output.text.trim() && !/[\\/]/.test(output.text) && ![".", ".."].includes(output.text)
           && (!password.visible || password.text === repeatPassword.text)
         onClicked: {
-          let ext = "." + panel.browser.sevenFormats[format.currentText], name = output.text.trim()
-          panel.path = Model.joinPath(Model.dirname(panel.sources[0]), name.toLowerCase().endsWith(ext) ? name : name + ext)
-          panel.request("create", { sources: panel.sources, format: format.currentText, level: level.currentIndex ? level.currentText[0] : "",
+          panel.path = Model.joinPath(Model.dirname(panel.sources[0]), panel.outputName)
+          panel.request("create", { sources: panel.sources, format: format.currentText, compression: panel.codec, level: level.currentIndex ? level.currentText[0] : "",
             threads: threads.value || "", method: method.currentIndex ? method.currentText : "",
             dictionary: dictRow.visible && dictionary.enabled && dictionary.currentIndex ? dictionary.currentText : "",
-            solid: dictRow.visible && solid.currentIndex ? solid.currentText : "", hideNames: hideNames.checked, aes: aes.checked }, () => {
+            solid: dictRow.visible && solid.currentIndex ? solid.currentText : "", hideNames: hideNames.checked, aes: aes.checked }, m => {
+            if (m.errors && m.errors.length) return
             panel.browser.activePane().refresh(); panel.browser.statusText = "Created " + panel.path; panel.finish()
           })
         }
@@ -244,7 +270,7 @@ C.Popup {
     }
     RowLayout {
       Layout.fillWidth: true
-      visible: panel.mode !== "done" && (panel.mode !== "create" || ["zip","7z"].includes(format.currentText))
+      visible: !panel.choosingLayer && panel.mode !== "done" && (panel.mode !== "create" || ["zip","7z"].includes(format.currentText))
       enabled: !panel.job
       C.TextField { id: password; Layout.fillWidth: true; placeholderText: "Password (optional)"; echoMode: TextInput.Password; onAccepted: if (panel.mode === "view" && !panel.extracting) panel.reload() }
       C.TextField { id: repeatPassword; visible: panel.mode === "create" && !!password.text; placeholderText: "Confirm password"; echoMode: TextInput.Password }
@@ -290,9 +316,17 @@ C.Popup {
         }
       }
     }
+    ColumnLayout {
+      visible: panel.choosingLayer
+      C.Label { text: "Which layer do you want to extract?" }
+      RowLayout {
+        C.Button { text: "Extract TAR file"; onClicked: panel.tarMode = "file" }
+        C.Button { text: "Extract TAR contents"; onClicked: panel.tarMode = "contents" }
+      }
+    }
     GridLayout {
       columns: 2; Layout.fillWidth: true
-      visible: panel.extracting && !panel.collision
+      visible: panel.extracting && !panel.collision && !panel.choosingLayer
       enabled: !panel.job
       C.Label { text: "Destination folder" }
       C.TextField { readOnly: !visible; id: destination; Layout.fillWidth: true; placeholderText: "Destination folder" }
@@ -300,6 +334,7 @@ C.Popup {
       C.SpinBox { id: extractThreads; from: 0; to: 256; editable: visible && activeFocus }
       C.Label { text: panel.mode === "view" ? panel.count + " selected" : panel.sources.length > 1 ? panel.sources.length + " archives remaining" : "Entire archive" }
       RowLayout {
+        C.Button { visible: panel.compressedTar; text: panel.tarMode === "file" ? "TAR file · Change" : "TAR contents · Change"; onClicked: panel.tarMode = "" }
         C.Button { visible: panel.mode === "view"; text: "Back"; onClicked: panel.pendingAction = "" }
         C.Button { text: panel.pendingAction === "move" ? "Move out" : "Extract"; enabled: !!destination.text.trim(); onClicked: panel.transfer(panel.pendingAction === "move") }
       }

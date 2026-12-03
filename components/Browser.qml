@@ -80,7 +80,7 @@ Item {
     sevenFormats = ({}); sevenExtensions = []; sevenStatus = ""
     if (!sevenEnabled) return
     service.request({op: "sevenzip", action: "probe"}, {
-      onDone: m => { if (generation === sevenGeneration) { sevenFormats = m.formats; sevenExtensions = m.extensions; refreshEntryMenu(); checkArchiveEntry() } },
+      onDone: m => { if (generation === sevenGeneration) { sevenFormats = m.formats; sevenExtensions = m.extensions; archivePanel.streamFormats = m.streams || []; refreshEntryMenu(); checkArchiveEntry() } },
       onError: m => { if (generation === sevenGeneration) sevenStatus = m.message }
     })
   }

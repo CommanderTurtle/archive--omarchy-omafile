@@ -503,9 +503,11 @@ paths and `..` are refused. Errors: `EINVAL` when `path` is not a file, `EUNSUPP
 without bsdtar, `ECANCELED`, and `EFAIL` with the tool's message. The temporary folder is
 removed on failure.
 
-The optional `7z-ex` dialog uses `{"op":"sevenzip","action":"extract","path":"/abs/archive","dest":"/abs/folder","threads":0}`. Zero selects automatic threading; 1-256 requests a count. An optional `password` goes to 7-Zip on stdin. Omit `members` to unpack the archive, including both layers of compressed TARs. The standard **Extract here** and **Compress…** actions do not use this operation. Pass member paths for a selection or set `extractHere` for the file manager's grouped, uniquely named output.
+The optional `7z-ex` dialog uses `{"op":"sevenzip","action":"extract","path":"/abs/archive","dest":"/abs/folder","threads":0}`. Zero selects automatic threading; 1-256 requests a count. An optional `password` goes to 7-Zip on stdin. For a whole compressed TAR, `tarMode: "file"` delivers the TAR itself; `"contents"` (the protocol default) unpacks its members. Pass `members` for a selection or set `extractHere` for grouped, uniquely named output. The standard **Extract here** and **Compress…** actions do not use this operation.
 
 For nested browsing, `openInside` takes a `member` and returns a `nested` handle. Pass the handle with the original archive path for further list, extract, move or open requests; release it with `closeInside`. Moving out of a writable chain updates the original only after successful delivery and repacking. An `archiveWarning` event waits for a matching `resolve` sequence: `continue`, `continueAll` (this job only), or `cancel`.
+
+The optional `7z-co` dialog takes writable formats from `sevenzip/probe`. For `create`, use `format: "tar", compression: "xz"` to stream a TAR into XZ, omit `compression` for a plain TAR, or use `format: "xz"` for one file. The probe's `streams` are the available compression choices.
 
 ### compress
 

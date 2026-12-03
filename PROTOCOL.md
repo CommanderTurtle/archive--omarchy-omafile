@@ -505,6 +505,8 @@ removed on failure.
 
 With 7-Zip enabled, the extraction dialog uses `{"op":"sevenzip","action":"extract","path":"/abs/archive","dest":"/abs/folder","threads":0}`. Zero selects automatic threading; 1-256 requests a count. An optional `password` goes to 7-Zip on stdin. Omit `members` to unpack the archive, including both layers of compressed TARs. Pass member paths for a selection or set `extractHere` for the file manager's grouped, uniquely named output.
 
+For nested browsing, `openInside` takes a `member` and returns a `nested` handle. Pass the handle with the original archive path for further list, extract, move or open requests; release it with `closeInside`. Moving out of a writable chain updates the original only after successful delivery and repacking. An `archiveWarning` event waits for a matching `resolve` sequence: `continue`, `continueAll` (this job only), or `cancel`.
+
 ### compress
 
 ```

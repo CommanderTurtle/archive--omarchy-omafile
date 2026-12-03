@@ -6,6 +6,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+from datetime import datetime
 from pathlib import Path
 
 
@@ -16,7 +17,7 @@ class ArchiveError(ValueError):
 def member(name):
     if os.sep == "\\":
         name = name.replace("\\", "/")
-    if (not name or "\\" in name or re.match(r"^[A-Za-z]:", name)
+    if (not name or len(name) > 4096 or name.count("/") > 512 or "\\" in name or re.match(r"^[A-Za-z]:", name)
             or any(ord(c) < 32 or ord(c) == 127 for c in name)
             or any(p in ("", ".", "..") for p in name.split("/"))):
         raise ArchiveError("Cannot safely address archive member: %r" % name)
@@ -35,28 +36,50 @@ def checked(event):
         raise ArchiveError("Cancelled")
 
 
-def run(exe, args, event, cwd=None, output=None, limit=32 << 20):
+def run(exe, args, event, cwd=None, output=None, limit=32 << 20, header_only=False, password=""):
     checked(event)
-    with subprocess.Popen([exe, *args], cwd=cwd, stdin=subprocess.DEVNULL,
-                          stdout=output if output is not None else subprocess.PIPE,
+    secret = password.encode("utf-8")
+    if len(secret) > 1024 or any(c in secret for c in (0, 10, 13)):
+        raise ArchiveError("Invalid archive password")
+    with subprocess.Popen([exe, *args], cwd=cwd, stdin=subprocess.PIPE if secret else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, env={**os.environ, "LC_ALL": "C.UTF-8"}) as proc:
-        out, err, overflow = bytearray(), bytearray(), threading.Event()
+        out, err, overflow, identified = bytearray(), bytearray(), threading.Event(), threading.Event()
+        failures = []
 
-        def drain(pipe, buf, cap):
-            with pipe:
-                while chunk := pipe.read(65536):
-                    if len(buf) + len(chunk) > cap:
-                        overflow.set()
-                        proc.kill()
-                        return
-                    buf.extend(chunk)
+        def drain(pipe, buf, cap, stdout=False):
+            try:
+                with pipe:
+                    count = 0
+                    while chunk := pipe.read1(65536):
+                        count += len(chunk)
+                        if count > cap:
+                            overflow.set()
+                            proc.kill()
+                            return
+                        if stdout and output is not None:
+                            output.write(chunk)
+                        else:
+                            buf.extend(chunk)
+                        if stdout and header_only and (re.search(rb"\r?\n----------\r?\n", buf) or b"Enter password (will not be echoed):" in buf):
+                            identified.set()
+                            proc.kill()
+                            return
+            except OSError as e:
+                failures.append(e)
+                proc.kill()
 
         threads = [threading.Thread(target=drain, args=(proc.stderr, err, 65536))]
-        if proc.stdout is not None:
-            threads.append(threading.Thread(target=drain, args=(proc.stdout, out, limit)))
+        threads.append(threading.Thread(target=drain, args=(proc.stdout, out, limit, True)))
         for thread in threads:
             thread.start()
         try:
+            if secret:
+                try:
+                    proc.stdin.write((secret + b"\n") * 2)
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    pass
             while proc.poll() is None:
                 try:
                     proc.wait(.15)
@@ -67,8 +90,12 @@ def run(exe, args, event, cwd=None, output=None, limit=32 << 20):
                 proc.kill()
             for thread in threads:
                 thread.join()
+        if failures:
+            raise failures[0]
         if overflow.is_set():
             raise ArchiveError("7-Zip output exceeds the listing limit")
+        if identified.is_set():
+            return "archive"
         if proc.returncode:
             raise ArchiveError(err.decode("utf-8", "replace").strip() or "7-Zip exited with code %d" % proc.returncode)
         return out.decode("utf-8") if out else ""
@@ -77,7 +104,7 @@ def run(exe, args, event, cwd=None, output=None, limit=32 << 20):
 def formats(exe, event):
     readable, writable = set(), {}
     for line in run(exe, ["i", "-sccUTF-8"], event).splitlines():
-        match = re.match(r"^\s*(?:\d+\s+)?([\w.+-]{12,})(?:\s+[.a-z0-9]{5})?\s{2,}(\S+)\s{2,}(.+)", line)
+        match = re.match(r"^\s*(?:\d+\s+)?([\w.+-]{12,})(?:\s+[.a-z0-9]{5})?\s{2,}(\S+)\s+(.+)", line)
         if not match:
             continue
         flags, kind, tail = match.groups()
@@ -94,9 +121,9 @@ def formats(exe, event):
     return dict(extensions=sorted(readable), formats=writable)
 
 
-def listing(exe, path, event):
+def listing(exe, path, event, password=""):
     before = stamp(path)
-    text = run(exe, ["l", "-slt", "-sccUTF-8", "--", str(path)], event).replace("\r\n", "\n")
+    text = run(exe, ["l", "-slt", "-sccUTF-8", "--", str(path)], event, password=password).replace("\r\n", "\n")
     header, sep, body = text.partition("\n----------\n")
     kind = re.search(r"^Type = (.+)$", header, re.M)
     if not sep or not kind:
@@ -114,25 +141,40 @@ def listing(exe, path, event):
             rec[key] = val
         if "Path" not in rec or len(rows) >= 100000:
             raise ArchiveError("Invalid or oversized archive directory")
-        name = member(rec["Path"])
-        if name in rows:
-            raise ArchiveError("Archive contains duplicate member names")
         attrs = rec.get("Attributes", "")
         directory = rec.get("Folder") == "+" or attrs.startswith("D") or bool(re.search(r"(?:^| )d[rwx-]{9}", attrs))
-        special = any(rec.get(k, "") not in ("", "-") for k in ("Symbolic Link", "Hard Link", "Alternate Stream", "Anti")) or bool(re.search(r"(?:^| )[lbcp s][rwx-]{9}", attrs))
+        stored = rec["Path"].replace(os.sep, "/")
+        name = stored
+        while name.startswith("./"):
+            name = name[2:]
+        if directory and name in ("", "."):
+            continue
+        member(name)
+        if name in rows:
+            raise ArchiveError("Archive contains duplicate member names")
+        unix_mode = re.search(r"(?:^| )[-0dlbcps]([rwxStTs-]{9})(?:$| )", attrs + " " + rec.get("Mode",""))
+        special = any(rec.get(k, "") not in ("", "-") for k in ("Symbolic Link", "Hard Link", "Alternate Stream", "Anti", "Device Major", "Device Minor")) or bool(re.search(r"(?:^| )[lbcps][rwxStTs-]{9}", attrs + " " + rec.get("Mode","")))
         rows[name] = dict(path=name, folder=directory, special=special, size=int(rec.get("Size") or 0),
                           packed=rec.get("Packed Size", ""), modified=rec.get("Modified", ""),
                           method=rec.get("Method", ""), crc=rec.get("CRC", ""), encrypted=rec.get("Encrypted") == "+")
+        if name != stored:
+            rows[name]["stored"] = stored
+        if unix_mode:
+            rows[name]["permissions"] = sum(1 << (8-i) for i,c in enumerate(unix_mode[1]) if c not in "-ST")
     for name in tuple(rows):
         parts = name.split("/")
         for i in range(1, len(parts)):
             parent = "/".join(parts[:i])
             row = rows.setdefault(parent, dict(path=parent, folder=True, implicit=True))
+            if len(rows) > 100000:
+                raise ArchiveError("Too many archive members")
             if not row["folder"] or row.get("special"):
                 raise ArchiveError("Conflicting directory entries in archive")
     if stamp(path) != before:
         raise ArchiveError("Archive changed while reading; reopen it")
-    return kind[1].lower(), rows, before, bool(re.search(r"^(?:Volumes = (?!1$)\d+|Multi-Volume = \+)$", header, re.M))
+    multipart = bool(re.search(r"^(?:Volumes = (?!1$)\d+|Multi-Volume = \+)$", header, re.M))
+    protected = "Enter password (will not be echoed):" in header or any(r.get("encrypted") for r in rows.values())
+    return kind[1].lower(), rows, before, multipart, protected
 
 
 def unique(name, exists):
@@ -159,6 +201,21 @@ def opts(kind, req):
         if method not in allowed.get(kind, ()):
             raise ArchiveError("Unsupported compression method")
         flags.append(("-m0=" if kind == "7z" else "-mm=") + method)
+    dictionary = str(req.get("dictionary") or "")
+    if dictionary:
+        if kind != "7z" or method not in ("","LZMA","LZMA2") or dictionary not in ("1m","4m","16m","32m","64m","128m"):
+            raise ArchiveError("Unsupported dictionary setting")
+        flags.append("-md=" + dictionary)
+    if req.get("solid") in ("on","off") and kind == "7z":
+        flags.append("-ms=" + req["solid"])
+    if req.get("password"):
+        if kind not in ("zip","7z"):
+            raise ArchiveError("Choose zip or 7z for encryption")
+        flags.append("-p")  # Read from stdin; the secret is never an argument.
+        if req.get("hideNames") and kind == "7z":
+            flags.append("-mhe=on")
+        if req.get("aes") and kind == "zip":
+            flags.append("-mem=AES256")
     return flags
 
 
@@ -166,7 +223,7 @@ def selected(rows, names, prefix):
     if prefix:
         member(prefix)
     if names is None:
-        return list(rows)
+        return [n for n in rows if not prefix or n.startswith(prefix + "/")]
     roots = set(names)
     if not roots or not roots <= rows.keys() or any(prefix and not n.startswith(prefix + "/") for n in roots):
         raise ArchiveError("Select members in the current archive folder")
@@ -177,6 +234,25 @@ def parents(name):
     while "/" in name:
         name = name.rsplit("/", 1)[0]
         yield name
+
+
+def still_present(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def restore_metadata(target, rec):
+    if "permissions" in rec:
+        target.chmod(rec["permissions"])
+    if rec.get("modified"):
+        try:
+            when = datetime.fromisoformat(rec["modified"]).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return
+        os.utime(target, (when, when))
 
 
 def edit(exe, path, version, kind, event, update):
@@ -195,12 +271,12 @@ def edit(exe, path, version, kind, event, update):
             raise ArchiveError("Archive changed; original left untouched")
 
 
-def remove_members(exe, working, names, event):
+def remove_members(exe, working, names, event, rows):
     if not names:
         return
     # List files carry one literal name per line; member() rules out line separators.
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=working.parent, delete=False) as f:
-        f.writelines(member(n) + "\n" for n in names)
+        f.writelines(rows[n].get("stored", member(n)) + "\n" for n in names)
     run(exe, ["d", "-spd", "-ssc", "-scsUTF-8", str(working), "@" + f.name], event)
 
 
@@ -211,18 +287,28 @@ def process(exe, req, event, conflict, deliver):
     path = Path(req["path"])
     if not path.is_absolute():
         raise ArchiveError("Choose an absolute archive path")
+    if action == "identify":
+        stamp(path)
+        try:
+            recognized = run(exe, ["l","-slt","-sccUTF-8","--",str(path)], event, header_only=True, limit=1<<20)
+        except ArchiveError:
+            checked(event)
+            return dict(readable=False)
+        return dict(readable=recognized == "archive")
     create = action == "create"
     if create:
-        kind, rows, version, multi = req.get("format", "7z"), {}, None, False
+        kind, rows, version, multi, protected = req.get("format", "7z"), {}, None, False, False
         if os.path.lexists(path):
             raise ArchiveError("An archive with this name already exists")
     else:
-        kind, rows, version, multi = listing(exe, path, event)
+        kind, rows, version, multi, protected = listing(exe, path, event, req.get("password", ""))
     if action == "list":
-        return dict(kind=kind, rows=list(rows.values()), multipart=multi)
+        return dict(kind=kind, rows=list(rows.values()), multipart=multi, protected=protected)
     writing = action in ("create", "add", "move")
     if writing and (multi or kind not in formats(exe, event)["formats"]):
         raise ArchiveError("This archive format is read-only")
+    if writing and protected:
+        raise ArchiveError("Protected archives are read-only; extract or copy members instead")
     if writing and not create and kind not in ("7z", "zip", "tar", "wim"):
         raise ArchiveError("Single-stream formats cannot be edited in place")
     prefix = member(req["folder"]) if req.get("folder") else ""
@@ -255,17 +341,26 @@ def process(exe, req, event, conflict, deliver):
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with target.open("xb") as f:
-                        run(exe, ["x", "-so", "-spd", "-ssc", "--", str(path), name], event, output=f)
+                        run(exe, ["x", "-so", "-spd", "-ssc", "--", str(path), rec.get("stored", name)], event,
+                            output=f, limit=rec["size"], password=req.get("password",""))
                     if target.stat().st_size != rec["size"]:
                         raise ArchiveError("Incomplete member: " + name)
+            for name in sorted(mapped, key=lambda n: n.count("/"), reverse=True):
+                restore_metadata(mapped[name], rows[name])
             if stamp(path) != version:
                 raise ArchiveError("Archive changed during extraction")
             result = deliver(list(stage.iterdir()), dest) if mapped else {}
             if action == "move" and not result.get("errors"):
-                gone = {n for n in mapped if not os.path.lexists(mapped[n])}
+                gone = {n for n in mapped if not still_present(mapped[n])}
                 remove = [n for n in gone if not rows[n].get("implicit") and not any(p in gone and not rows[p].get("implicit") for p in parents(n))]
                 if remove:
-                    edit(exe, path, version, kind, event, lambda w: remove_members(exe, w, remove, event))
+                    def remove_copied(w):
+                        remove_members(exe, w, remove, event, rows)
+                        remaining = listing(exe, w, event)[1]
+                        expected = {n for n in rows if not rows[n].get("implicit") and n not in gone}
+                        if expected != {n for n in remaining if not remaining[n].get("implicit")}:
+                            raise ArchiveError("7-Zip changed unexpected members; original archive retained")
+                    edit(exe, path, version, kind, event, remove_copied)
             return result
     if action not in ("create", "add"):
         raise ArchiveError("Unknown archive action")
@@ -324,7 +419,11 @@ def process(exe, req, event, conflict, deliver):
         if not any(stage.iterdir()):
             return dict(skipped=skipped)
         def write(w):
-            remove_members(exe, w, [n for n in removed if not rows[n].get("implicit") and not any(p in removed and not rows[p].get("implicit") for p in parents(n))], event)
-            run(exe, ["a", *opts(kind, req), "-spd", "-ssc", "--", str(w), "."], event, cwd=stage)
+            remove_members(exe, w, [n for n in removed if not rows[n].get("implicit") and not any(p in removed and not rows[p].get("implicit") for p in parents(n))], event, rows)
+            run(exe, ["a", *opts(kind, req), "-spd", "-ssc", "--", str(w), "."], event, cwd=stage, password=req.get("password",""))
+            if not create:
+                updated = listing(exe, w, event)[1]
+                if set(updated) != set(exists):
+                    raise ArchiveError("7-Zip changed unexpected members; original archive retained")
         edit(exe, path, version, kind, event, write)
     return dict(skipped=skipped)

@@ -38,7 +38,8 @@ Item {
   property string settingsSection: "opening"
   readonly property real viewScale: clampViewScale(service ? service.settingNow("viewScale", 1) : 1)
   property var pendingDrop: null
-  onMenuOpenChanged: if (!menuOpen) pendingDrop = null
+  onMenuOpenChanged: { if (!menuOpen) pendingDrop = null; Qt.callLater(checkArchiveEntry) }
+  onMenuEntryChanged: Qt.callLater(checkArchiveEntry)
   property bool menuOpen: false
   property int menuCursor: -1
   property var menuActions: []
@@ -56,13 +57,30 @@ Item {
   property var sevenExtensions: []
   property string sevenStatus: ""
   property int sevenGeneration: 0
+  property int sevenProbe: 0
+  property string sevenReadablePath: ""
+  function checkArchiveEntry() {
+    if (sevenProbe && service) service.cancel(sevenProbe)
+    sevenProbe = 0; sevenReadablePath = ""
+    if (!menuOpen || menuKind !== "" || !sevenEnabled || !sevenExtensions.length || picking || !menuEntry || menuEntry.isDir || menuEntry.isBroken || menuEntry.isLink) return
+    const entries = compressTargets(menuEntry)
+    if (entries.length !== 1) return
+    const path = menuEntry.path
+    sevenProbe = service.request({op:"sevenzip", action:"identify", path:path}, {
+      onDone: m => {
+        if (m.id !== sevenProbe) return
+        sevenProbe = 0; sevenReadablePath = m.readable ? path : ""; refreshEntryMenu()
+      },
+      onError: m => { if (m.id === sevenProbe) sevenProbe = 0 }
+    })
+  }
   onSevenEnabledChanged: Qt.callLater(probeSeven)
   function probeSeven() {
     const generation = ++sevenGeneration
     sevenFormats = ({}); sevenExtensions = []; sevenStatus = ""
     if (!sevenEnabled) return
     service.request({op: "sevenzip", action: "probe"}, {
-      onDone: m => { if (generation === sevenGeneration) { sevenFormats = m.formats; sevenExtensions = m.extensions; refreshEntryMenu() } },
+      onDone: m => { if (generation === sevenGeneration) { sevenFormats = m.formats; sevenExtensions = m.extensions; refreshEntryMenu(); checkArchiveEntry() } },
       onError: m => { if (generation === sevenGeneration) sevenStatus = m.message }
     })
   }
@@ -72,7 +90,19 @@ Item {
     closeMenu()
     archivePanel.start(action, targets)
   }
-  ArchivePanel { id: archivePanel; browser: root }
+  ArchivePanel {
+    id: archivePanel
+    browser: root
+    font.family: Style.font.family
+    palette.window: Color.popups.background
+    palette.windowText: Color.popups.text
+    palette.base: Color.menu.background
+    palette.text: Color.menu.text
+    palette.button: Color.menu.background
+    palette.buttonText: Color.menu.text
+    palette.highlight: Color.menu.selectedBackground
+    palette.highlightedText: Color.menu.selectedText
+  }
   property bool transfersOpen: false
   property bool transfersMinimized: false
   property bool transfersAutoOpened: false
@@ -426,6 +456,7 @@ Item {
   }
 
   Component.onDestruction: {
+    if (sevenProbe && service) service.cancel(sevenProbe)
     cancelPreviewRead()
     if (pickerRequest) answerPick({ ok: false })
   }
@@ -1209,7 +1240,7 @@ Item {
         const targets = compressTargets(entry)
         if (targets.length) {
           const single = targets.length === 1 && !entry.isDir && !entry.isBroken && !entry.isLink
-          const readable = single && (Model.isArchive(entry) || sevenExtensions.includes(entry.name.split(".").pop().toLowerCase()))
+          const readable = single && sevenReadablePath === entry.path
           items.push({ key: "sevenzip", label: "", kind: "sevenzip", readable: readable })
         }
       }

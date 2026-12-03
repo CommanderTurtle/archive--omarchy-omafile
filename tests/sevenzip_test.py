@@ -4,6 +4,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import tarfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
@@ -72,3 +73,38 @@ class ArchiveWorkflow(unittest.TestCase):
         self.call("create", format="gzip", sources=[self.file("single.txt", "one")])
         self.call("extract", dest=str(self.dest))
         self.assertEqual(next(self.dest.iterdir()).read_text(), "one")
+
+    def test_tar_dot_prefix(self):
+        self.archive = self.base / "bundle.tar"
+        with tarfile.open(self.archive, "w") as archive:
+            archive.add(self.file("example.txt","nested"), arcname="./notes/example.txt")
+        self.call("extract", folder="notes", members=["notes/example.txt"], dest=str(self.dest))
+        self.assertEqual((self.dest/"example.txt").read_text(), "nested")
+
+    def test_extract_current_folder_and_move_only_delivered_members(self):
+        self.archive = self.base / "tree.zip"
+        self.file("group/keep.txt","untouched")
+        self.file("group/send.txt","send")
+        self.call("create", format="zip", sources=[str(self.base/"group"),self.file("outside.txt","other")])
+        self.call("extract", folder="group", dest=str(self.dest))
+        self.assertEqual({p.name for p in self.dest.iterdir()}, {"keep.txt","send.txt"})
+        (self.dest/"send.txt").unlink()
+        def skip_existing(paths,dest):
+            for path in paths:
+                if not (dest/path.name).exists():
+                    shutil.move(str(path), dest)
+            return {"skipped":1}
+        z.process(self.exe, dict(action="move", path=str(self.archive), folder="group", dest=str(self.dest),
+                               members=["group/keep.txt","group/send.txt"]), threading.Event(), None, skip_existing)
+        self.assertEqual({r["path"] for r in self.call("list")["rows"]}, {"group","group/keep.txt","outside.txt"})
+
+    def test_header_detection_and_encrypted_copy(self):
+        self.archive = self.base / "extensionless"
+        self.call("create", format="7z", sources=[self.file("protected.txt","important")],
+                  password="test-only", hideNames=True, solid="on", dictionary="1m")
+        self.assertTrue(self.call("identify")["readable"])
+        self.assertTrue(self.call("list", password="test-only")["protected"])
+        self.call("extract", password="test-only", dest=str(self.dest))
+        self.assertEqual((self.dest / "protected.txt").read_text(), "important")
+        self.archive = Path(self.file("ordinary.zip","plain text, not an archive"))
+        self.assertFalse(self.call("identify")["readable"])

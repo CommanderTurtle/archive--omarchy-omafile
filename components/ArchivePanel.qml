@@ -27,15 +27,18 @@ C.Popup {
   property string pendingAction: ""
   property var incoming: []
   property bool mutableArchive: false
+  property string details: ""
   property var filtered: []
   readonly property int count: Object.keys(chosen).length
 
   function start(which, targets) {
     mode = which; sources = targets.map(t => t.path); folder = ""; kind = ""; rows = []; filtered = []
     chosen = ({}); anchorIndex = -1; collision = null; pendingAction = ""; incoming = []; search.text = ""
-    path = targets[0].path; destination.text = Model.dirname(path); message = ""
+    path = targets[0].path; destination.text = Model.dirname(path); message = ""; details = ""
     format.currentIndex = Math.max(0, format.find("7z"))
     level.currentIndex = 0; method.currentIndex = 0; threads.value = 0
+    password.clear(); repeatPassword.clear(); dictionary.currentIndex = 0; solid.currentIndex = 0
+    hideNames.checked = false; aes.checked = false
     output.text = Model.compressName(targets)
     open()
     if (which !== "create") reload()
@@ -61,12 +64,15 @@ C.Popup {
       anchorIndex = i
     }
     chosen = next
+    const item = filtered[i]
+    details = item.path + (item.crc ? "   CRC: " + item.crc : "") + (item.encrypted ? "   Encrypted" : "")
   }
   function request(action, fields, done) {
     if (job) return
     message = "7-Zip: " + action + "…"
     let entries = []
-    job = service.request(Object.assign({ op: "sevenzip", action: action, path: path, folder: folder }, fields), {
+    job = service.request(Object.assign({ op: "sevenzip", action: action, path: path, folder: folder,
+      password: password.visible ? password.text : "" }, fields), {
       onData: m => {
         if (m.t === "entries") entries.push(...m.rows)
         if (m.t === "conflict") { collision = m; applyAll.checked = false }
@@ -84,7 +90,7 @@ C.Popup {
   function reload(note) {
     request("list", {}, (m, entries) => {
       kind = m.kind; rows = entries
-      mutableArchive = !m.multipart && ["7z","zip","tar","wim"].includes(kind)
+      mutableArchive = !m.multipart && !m.protected && ["7z","zip","tar","wim"].includes(kind)
       if (folder && !rows.some(r => r.path === folder && r.folder)) folder = ""
       filterRows(); message = note || ""
     })
@@ -115,7 +121,7 @@ C.Popup {
     if (job) service.cancel(job)
     job = 0; close()
   }
-  onClosed: { if (job) service.cancel(job); job = 0; rows = []; filtered = []; incoming = [] }
+  onClosed: { if (job) service.cancel(job); job = 0; rows = []; filtered = []; incoming = []; password.clear(); repeatPassword.clear() }
   Component.onDestruction: if (job && service) service.cancel(job)
   Connections {
     target: panel.service
@@ -125,6 +131,7 @@ C.Popup {
   }
   Shortcut { sequence: "Ctrl+V"; enabled: panel.opened && panel.mode === "view" && !destination.activeFocus && !search.activeFocus; onActivated: panel.paste() }
   Shortcut { sequence: "Esc"; enabled: panel.opened; onActivated: panel.finish() }
+  Shortcut { sequence: "A"; enabled: panel.opened && !!panel.collision && !panel.collision.folders; onActivated: applyAll.checked = !applyAll.checked }
   Timer { id: debounce; interval: 120; onTriggered: panel.filterRows() }
   contentItem: ColumnLayout {
     spacing: 8
@@ -153,27 +160,51 @@ C.Popup {
         C.ComboBox { id: method; model: ["Default"].concat(format.currentText === "7z" ? ["LZMA2","LZMA","PPMd","BZip2","Copy"] : format.currentText === "zip" ? ["Deflate","Deflate64","BZip2","LZMA","PPMd","Copy"] : []) }
         C.Label { text: "CPU threads (0 = automatic)" }
         C.SpinBox { id: threads; from: 0; to: 256; editable: true }
+        C.Label { visible: dictRow.visible; text: "Dictionary / solid mode" }
+        RowLayout { id: dictRow; visible: format.currentText === "7z"
+          C.ComboBox { id: dictionary; enabled: ["Default","LZMA","LZMA2"].includes(method.currentText); model: ["Default","1m","4m","16m","32m","64m","128m"] }
+          C.ComboBox { id: solid; model: ["Default","on","off"] }
+        }
       }
       C.Button {
         text: "Create archive"; enabled: !!format.currentText && !!output.text.trim() && !/[\\/]/.test(output.text) && ![".", ".."].includes(output.text)
+          && (!password.visible || password.text === repeatPassword.text)
         onClicked: {
           let ext = "." + panel.browser.sevenFormats[format.currentText], name = output.text.trim()
           panel.path = Model.joinPath(Model.dirname(panel.sources[0]), name.toLowerCase().endsWith(ext) ? name : name + ext)
           panel.request("create", { sources: panel.sources, format: format.currentText, level: level.currentIndex ? level.currentText[0] : "",
-            threads: threads.value || "", method: method.currentIndex ? method.currentText : "" }, () => {
+            threads: threads.value || "", method: method.currentIndex ? method.currentText : "",
+            dictionary: dictRow.visible && dictionary.enabled && dictionary.currentIndex ? dictionary.currentText : "",
+            solid: dictRow.visible && solid.currentIndex ? solid.currentText : "", hideNames: hideNames.checked, aes: aes.checked }, () => {
             panel.browser.activePane().refresh(); panel.browser.statusText = "Created " + panel.path; panel.finish()
           })
         }
       }
     }
     RowLayout {
+      Layout.fillWidth: true
+      visible: panel.mode !== "create" || ["zip","7z"].includes(format.currentText)
+      enabled: !panel.job
+      C.TextField { id: password; Layout.fillWidth: true; placeholderText: "Password (optional)"; echoMode: TextInput.Password; onAccepted: if (panel.mode !== "create") panel.reload() }
+      C.TextField { id: repeatPassword; visible: panel.mode === "create" && !!password.text; placeholderText: "Confirm password"; echoMode: TextInput.Password }
+      C.CheckBox { id: hideNames; visible: panel.mode === "create" && format.currentText === "7z" && !!password.text; text: "Encrypt names" }
+      C.CheckBox { id: aes; visible: panel.mode === "create" && format.currentText === "zip" && !!password.text; text: "Use AES-256" }
+      C.Button { visible: panel.mode !== "create" && !!password.text; text: "Unlock"; onClicked: panel.reload() }
+    }
+    RowLayout {
       visible: panel.mode !== "create"
       C.Button { text: "↑"; enabled: !!panel.folder && !panel.job; onClicked: panel.browse(panel.folder.split("/").slice(0,-1).join("/")) }
       C.Label { Layout.fillWidth: true; textFormat: Text.PlainText; text: panel.kind + "  /" + panel.folder; elide: Text.ElideMiddle }
       C.Label { text: "⌕" }
-      C.TextField { id: search; placeholderText: "ripgrep"; selectByMouse: true; onTextChanged: debounce.restart() }
+      C.TextField { id: search; placeholderText: "ripgrep"; Accessible.name: "ripgrep"; selectByMouse: true; onTextChanged: debounce.restart() }
     }
-    C.Label { visible: panel.mode !== "create"; text: "Name   /   Size   /   Packed   /   Modified   /   Method"; opacity: .7 }
+    RowLayout {
+      visible: panel.mode !== "create"; Layout.fillWidth: true
+      C.Label { Layout.fillWidth: true; text: "Name" }
+      Repeater { model: ["Size","Packed","Modified","Method"]
+        C.Label { required property int index; required property string modelData; Layout.preferredWidth: [70,70,140,65][index]; text: modelData }
+      }
+    }
     ListView {
       id: list
       visible: panel.mode !== "create"
@@ -229,6 +260,6 @@ C.Popup {
     }
     Item { Layout.fillHeight: true; visible: panel.mode === "create" }
     C.Label { Layout.fillWidth: true; textFormat: Text.PlainText; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight
-      text: panel.message || (panel.mode === "create" ? "Default delegates to 7-Zip." : panel.filtered.length + " entries · " + panel.count + " selected") }
+      text: panel.message || (panel.mode === "create" ? "Default delegates to 7-Zip." : panel.filtered.length + " entries · " + panel.count + " selected" + (panel.count === 1 ? "  |  " + panel.details : "")) }
   }
 }

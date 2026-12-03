@@ -1620,9 +1620,6 @@ Item {
     }
     else if (key === "shortcuts") showDialog("shortcuts", "Keyboard shortcuts", "", null)
   }
-  // Ln.kr / Make previewer links, driven by the lateral linkodec binary.
-  // The binary is resolved on first use (known path, then a lightweight
-  // foldername scan for the rust target) and cached for the session.
   function lnkrVariant() {
     var v = service ? service.settingNow("lnkrVariant", "v3") : "v3"
     v = String(v || "v3")
@@ -1635,16 +1632,19 @@ Item {
       onError: e => onError(String(e.message || "Encode failed"))
     })
   }
+  function lnkrCopy(text, label) {
+    service.request({ op: "lnkrclipboard", text: text }, {
+      onDone: function () { statusText = "Ln.kr: " + label + " copied" },
+      onError: function (m) { statusText = "Ln.kr: " + (m.message || "clipboard failed") }
+    })
+  }
   function lnkrOpen(url, mode) {
     if (url.length > 120000) {
-      service.request({ op: "lnkrclipboard", text: url }, {
-        onDone: function () { statusText = "Ln.kr: " + mode + " copied" },
-        onError: function (msg) { statusText = "Ln.kr: " + (typeof msg === "string" ? msg : "clipboard failed") }
-      })
+      lnkrCopy(url, mode)
       return
     }
-    Quickshell.execDetached(["/bin/sh", "-c", "WS=$(hyprctl activeworkspace 2>/dev/null | awk '{print $2}'); H=$(hyprctl windows 2>/dev/null | grep -i helium | grep -c \"$WS\" 2>/dev/null); if [ \"${H:-0}\" -gt 0 ]; then exec helium-browser \"$1\"; else exec helium-browser --new-window \"$1\"; fi", "_", url])
-    statusText = "Ln.kr: " + mode + " opened"
+    const error = service.openLinkoderUrl(url)
+    statusText = error || ("Ln.kr: " + mode + " opened")
   }
   function runLnkr(mode, copyOnly) {
     var entry = menuEntry
@@ -1655,8 +1655,7 @@ Item {
       statusText = "Ln.kr: encoding " + name
       lnkrEncode(entry.path, mode, function (url) {
         var hash = url.indexOf("#") >= 0 ? url.slice(url.indexOf("#")) : url
-        service.copyToClipboardText(hash)
-        statusText = "Ln.kr: hashtag copied"
+        lnkrCopy(hash, "hashtag")
       }, function (msg) { statusText = "Ln.kr: " + msg })
       return
     }
@@ -4255,6 +4254,13 @@ Item {
                       { label: "v4", value: "v4" }
                     ]
                     onChanged: function (v) { root.applySettingNow("lnkrVariant", v) }
+                  }
+
+                  Loader {
+                    width: parent.width
+                    active: root.dialogMode === "settings" && root.settingsSection === "linkoder" && root.boolSetting("lnkrEnabled", false)
+                    visible: active
+                    sourceComponent: LinkoderLauncher { service: root.service }
                   }
 
                   Repeater {

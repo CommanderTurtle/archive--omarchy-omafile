@@ -50,6 +50,8 @@
       "windowMode": "window",
       "trashConfirm": true,
       "lnkrVariant": "v3",
+      "lnkrLauncher": "",
+      "lnkrLauncherCommand": "",
       "lnkrLinkBase": "a.shel.sh",
       "lnkrMakeBase": "app.shel.sh/make",
       "sevenZipEnabled": false
@@ -204,6 +206,18 @@
         "type": "boolean",
         "label": "Ask before a right click empties the trash",
         "defaultValue": true
+      },
+      {
+        "key": "lnkrLauncher",
+        "type": "string",
+        "label": "Linkoder launcher: empty for system default, app:<desktop ID>, or command",
+        "defaultValue": ""
+      },
+      {
+        "key": "lnkrLauncherCommand",
+        "type": "string",
+        "label": "Custom Linkoder executable and flags",
+        "defaultValue": ""
       },
       {
         "key": "lnkrVariant",

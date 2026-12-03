@@ -107,7 +107,7 @@ Item {
     if (index < 0 || index >= pane.rows.length) return false
     var extend = (mouse.modifiers & Qt.ShiftModifier) !== 0
     var toggle = (mouse.modifiers & Qt.ControlModifier) !== 0
-    if (!extend && !toggle && pane.selection[pane.rows[index][0]]) {
+    if (!extend && !toggle && pane.selection[pane.rowKey(pane.rows[index])]) {
       pane.cursorIndex = index
       return true
     }
@@ -169,14 +169,14 @@ Item {
   function collectSelected() {
     var out = []
     for (var i = 0; i < rows.length; i++)
-      if (selection[rows[i][0]]) out.push(Model.decodeEntry(rows[i], pane.path))
+      if (selection[rowKey(rows[i])]) out.push(Model.decodeEntry(rows[i], pane.path))
     return out
   }
 
   function selectedPaths() {
     var out = []
     for (var i = 0; i < rows.length; i++)
-      if (selection[rows[i][0]]) out.push(Model.decodeEntry(rows[i], pane.path).path)
+      if (selection[rowKey(rows[i])]) out.push(Model.decodeEntry(rows[i], pane.path).path)
     return out
   }
 
@@ -286,7 +286,7 @@ Item {
       if (h > 0) {
         var i0 = Math.max(0, Math.floor(top / h))
         var i1 = Math.min(pane.rows.length - 1, Math.floor(bottom / h))
-        for (var i = i0; i <= i1; i++) next[pane.rows[i][0]] = true
+        for (var i = i0; i <= i1; i++) next[pane.rowKey(pane.rows[i])] = true
       }
     } else {
       var cw = gridView.cellWidth
@@ -300,7 +300,7 @@ Item {
         for (var r = r0; r <= r1; r++) {
           for (var c = c0; c <= c1; c++) {
             var idx = r * cols + c
-            if (idx >= 0 && idx < pane.rows.length) next[pane.rows[idx][0]] = true
+            if (idx >= 0 && idx < pane.rows.length) next[pane.rowKey(pane.rows[idx])] = true
           }
         }
       }
@@ -437,6 +437,12 @@ Item {
       pane.searching = false
       reload()
     }
+  }
+
+  Connections {
+    target: pane.service
+    ignoreUnknownSignals: true
+    function onRecentHistoryChanged() { if (pane.virtualView) pane.refresh() }
   }
 
   function loadRecent() {
@@ -722,13 +728,13 @@ Item {
     var keepY = view.contentY
     var keepSelection = ({})
     for (var k in selection) if (selection[k]) keepSelection[k] = true
-    var cursorName = cursorIndex >= 0 && cursorIndex < rows.length ? rows[cursorIndex][0] : ""
+    var cursorName = cursorIndex >= 0 && cursorIndex < rows.length ? rowKey(rows[cursorIndex]) : ""
     entries = list
     rebuild()
     var nextSelection = ({})
     var nextCursor = -1
     for (var i = 0; i < rows.length; i++) {
-      var name = rows[i][0]
+      var name = rowKey(rows[i])
       if (keepSelection[name]) nextSelection[name] = true
       if (name === cursorName) nextCursor = i
     }
@@ -744,7 +750,7 @@ Item {
     if (index < 0 || index >= rows.length) return
     cursorIndex = index
     if (toggle) {
-      var name = rows[index][0]
+      var name = rowKey(rows[index])
       var next = ({})
       for (var k in selection) next[k] = selection[k]
       next[name] = !next[name]
@@ -756,19 +762,19 @@ Item {
       var lo = Math.min(anchorIndex, index)
       var hi = Math.max(anchorIndex, index)
       var range = ({})
-      for (var i = lo; i <= hi; i++) range[rows[i][0]] = true
+      for (var i = lo; i <= hi; i++) range[rowKey(rows[i])] = true
       selection = range
       return
     }
     var single = ({})
-    single[rows[index][0]] = true
+    single[rowKey(rows[index])] = true
     selection = single
     anchorIndex = index
   }
 
   function toggleCursorSelection() {
     if (cursorIndex < 0 || cursorIndex >= rows.length) return
-    var name = rows[cursorIndex][0]
+    var name = rowKey(rows[cursorIndex])
     var next = ({})
     for (var k in selection) next[k] = selection[k]
     next[name] = !next[name]
@@ -779,7 +785,7 @@ Item {
   function invertSelection() {
     var next = ({})
     for (var i = 0; i < rows.length; i++) {
-      var name = rows[i][0]
+      var name = rowKey(rows[i])
       if (!selection[name]) next[name] = true
     }
     selection = next
@@ -787,7 +793,7 @@ Item {
 
   function selectAll() {
     var all = ({})
-    for (var i = 0; i < rows.length; i++) all[rows[i][0]] = true
+    for (var i = 0; i < rows.length; i++) all[rowKey(rows[i])] = true
     selection = all
   }
 
@@ -1077,7 +1083,7 @@ Item {
         if (mouse.button === Qt.RightButton) {
           if (pressedIndex >= 0) {
             var hit = Model.decodeEntry(pane.rows[pressedIndex], pane.path)
-            if (!pane.selection[pane.rows[pressedIndex][0]]) pane.setCursor(pressedIndex, false, false)
+            if (!pane.selection[pane.rowKey(pane.rows[pressedIndex])]) pane.setCursor(pressedIndex, false, false)
             pane.contextRequested(hit, mouse.x, mouse.y)
             return
           }
@@ -1227,7 +1233,7 @@ Item {
           width: listView.width
           height: pane.rowHeight
           color: rowDrop.containsDrag ? Util.alpha(pane.accent, 0.3)
-            : pane.selection[modelData[0]]
+            : pane.selection[pane.rowKey(modelData)]
             ? Util.alpha(pane.accent, Style.selectedFillAlpha)
             : (rowHover.hovered ? Util.alpha(pane.fg, Style.hoverFillAlpha) : "transparent")
 
@@ -1264,7 +1270,7 @@ Item {
               pane.activated()
               if (mouse.button !== Qt.LeftButton) pane.dragUriList = ""
               if (mouse.button === Qt.RightButton) {
-                if (!pane.selection[row.modelData[0]]) pane.setCursor(row.index, false, false)
+                if (!pane.selection[pane.rowKey(row.modelData)]) pane.setCursor(row.index, false, false)
                 pane.contextRequested(row.entry, mouse.x + row.x, mouse.y + row.y)
                 return
               }
@@ -1432,11 +1438,11 @@ Item {
             radius: Style.cornerRadius
             color: cellDrop.containsDrag
               ? Util.alpha(pane.accent, 0.3)
-              : (pane.selection[cell.modelData[0]]
+              : (pane.selection[pane.rowKey(cell.modelData)]
                 ? Util.alpha(pane.accent, Style.selectedFillAlpha)
                 : (cellHover.hovered ? Util.alpha(pane.fg, Style.hoverFillAlpha) : "transparent"))
             readonly property bool isCursor: pane.cursorIndex === cell.index && pane.active
-            readonly property bool isSelected: pane.selection[cell.modelData[0]] === true
+            readonly property bool isSelected: pane.selection[pane.rowKey(cell.modelData)] === true
             border.width: isCursor || isSelected ? Math.max(1, Style.space(1)) : 0
             border.color: isCursor ? Util.alpha(pane.accent, 0.8) : Util.alpha(pane.accent, 0.35)
           }
@@ -1467,7 +1473,7 @@ Item {
               pane.activated()
               if (mouse.button !== Qt.LeftButton) pane.dragUriList = ""
               if (mouse.button === Qt.RightButton) {
-                if (!pane.selection[cell.modelData[0]]) pane.setCursor(cell.index, false, false)
+                if (!pane.selection[pane.rowKey(cell.modelData)]) pane.setCursor(cell.index, false, false)
                 pane.contextRequested(cell.entry, mouse.x + cell.x, mouse.y + cell.y)
                 return
               }

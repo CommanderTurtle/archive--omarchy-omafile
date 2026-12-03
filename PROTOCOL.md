@@ -405,6 +405,10 @@ recent copies are kept. Errors: `EINVAL` for anything that is not a regular file
 Replies `{"t": "thumbtypes", "exts": ["avi", "mkv", "mp4", "pdf", ...]}` then `done`:
 the lowercase file extensions some installed thumbnailer can handle.
 
+### recent, forgetrecent
+
+`recent` lists local files and folders from XDG's `recently-used.xbel`. Send `{"id":1,"op":"forgetrecent","paths":["/home/me/notes"]}` to forget exact paths, or `{"id":1,"op":"forgetrecent","all":true}` for all local entries, including those outside the displayed list. Neither request changes the files or non-local history. The reply includes the number of bookmarks removed.
+
 ### bookmarks, setbookmarks
 
 ```

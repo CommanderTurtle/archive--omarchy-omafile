@@ -1,0 +1,234 @@
+import QtQuick
+import QtQuick.Controls as C
+import QtQuick.Layouts
+import "../Model.js" as Model
+
+C.Popup {
+  id: panel
+  required property var browser
+  readonly property var service: browser.service
+  anchors.centerIn: parent
+  width: Math.min(parent.width - 12, 960)
+  height: Math.min(parent.height - 12, 600)
+  modal: true
+  focus: true
+  closePolicy: C.Popup.NoAutoClose
+  property string mode: ""
+  property string path: ""
+  property string folder: ""
+  property string kind: ""
+  property string message: ""
+  property var sources: []
+  property var rows: []
+  property var chosen: ({})
+  property int anchorIndex: -1
+  property int job: 0
+  property var collision: null
+  property string pendingAction: ""
+  property var incoming: []
+  property bool mutableArchive: false
+  property var filtered: []
+  readonly property int count: Object.keys(chosen).length
+
+  function start(which, targets) {
+    mode = which; sources = targets.map(t => t.path); folder = ""; kind = ""; rows = []; filtered = []
+    chosen = ({}); anchorIndex = -1; collision = null; pendingAction = ""; incoming = []; search.text = ""
+    path = targets[0].path; destination.text = Model.dirname(path); message = ""
+    format.currentIndex = Math.max(0, format.find("7z"))
+    level.currentIndex = 0; method.currentIndex = 0; threads.value = 0
+    output.text = Model.compressName(targets)
+    open()
+    if (which !== "create") reload()
+  }
+  function browse(where) {
+    folder = where; search.clear(); chosen = ({}); anchorIndex = -1; filterRows()
+  }
+  function filterRows() {
+    let prefix = folder ? folder + "/" : "", needle = search.text.trim().toLowerCase()
+    filtered = rows.filter(r => r.path.startsWith(prefix) && (needle
+      ? r.path.slice(prefix.length).toLowerCase().includes(needle)
+      : !r.path.slice(prefix.length).includes("/")) && r.path !== folder)
+      .sort((a,b) => Number(b.folder)-Number(a.folder) || a.path.localeCompare(b.path))
+    chosen = ({}); anchorIndex = -1
+  }
+  function selectRow(i, mods) {
+    let next = (mods & (Qt.ControlModifier | Qt.ShiftModifier)) ? Object.assign({}, chosen) : {}
+    if ((mods & Qt.ShiftModifier) && anchorIndex >= 0) {
+      for (let j=Math.min(i, anchorIndex); j<=Math.max(i, anchorIndex); j++) next["/" + filtered[j].path] = true
+    } else {
+      const key = "/" + filtered[i].path
+      if ((mods & Qt.ControlModifier) && next[key]) delete next[key]; else next[key] = true
+      anchorIndex = i
+    }
+    chosen = next
+  }
+  function request(action, fields, done) {
+    if (job) return
+    message = "7-Zip: " + action + "…"
+    let entries = []
+    job = service.request(Object.assign({ op: "sevenzip", action: action, path: path, folder: folder }, fields), {
+      onData: m => {
+        if (m.t === "entries") entries.push(...m.rows)
+        if (m.t === "conflict") { collision = m; applyAll.checked = false }
+        if (m.t === "progress" && m.current) message = Model.basename(m.current)
+      },
+      onDone: m => {
+        job = 0; collision = null
+        let errors = m.errors || []
+        message = errors.length ? errors[0].message : (m.skipped ? m.skipped + " skipped" : "")
+        if (done) done(m, entries)
+      },
+      onError: m => { job = 0; collision = null; message = m.message || "7-Zip failed" }
+    })
+  }
+  function reload(note) {
+    request("list", {}, (m, entries) => {
+      kind = m.kind; rows = entries
+      mutableArchive = !m.multipart && ["7z","zip","tar","wim"].includes(kind)
+      if (folder && !rows.some(r => r.path === folder && r.folder)) folder = ""
+      filterRows(); message = note || ""
+    })
+  }
+  function paste() {
+    if (job || !mutableArchive || mode !== "view" || pendingAction) return
+    service.readSystemClipboard(sys => {
+      if (!opened || job) return
+      const clip = sys || service.clipboard
+      incoming = clip && clip.paths ? clip.paths.slice() : []
+      if (incoming.length) pendingAction = "add"; else message = "No files on the clipboard"
+    })
+  }
+  function transfer(move) {
+    const fields = { dest: destination.text }
+    if (mode !== "extract") fields.members = Object.keys(chosen).map(k => k.slice(1))
+    request(move ? "move" : "extract", fields, m => {
+      browser.activePane().refresh()
+      const note = message || (move ? "Moved to " : "Extracted to ") + destination.text
+      if (move) reload(note); else message = note
+    })
+  }
+  function answer(action) {
+    service.sendRaw({ id: job, op: "resolve", seq: collision.seq, action: action, applyAll: applyAll.checked })
+    collision = null
+  }
+  function finish() {
+    if (job) service.cancel(job)
+    job = 0; close()
+  }
+  onClosed: { if (job) service.cancel(job); job = 0; rows = []; filtered = []; incoming = [] }
+  Component.onDestruction: if (job && service) service.cancel(job)
+  Connections {
+    target: panel.service
+    function onHelperReadyChanged() {
+      if (!panel.service.helperReady && panel.job) { panel.job = 0; panel.collision = null; panel.message = "File helper stopped; reopen the archive" }
+    }
+  }
+  Shortcut { sequence: "Ctrl+V"; enabled: panel.opened && panel.mode === "view" && !destination.activeFocus && !search.activeFocus; onActivated: panel.paste() }
+  Shortcut { sequence: "Esc"; enabled: panel.opened; onActivated: panel.finish() }
+  Timer { id: debounce; interval: 120; onTriggered: panel.filterRows() }
+  contentItem: ColumnLayout {
+    spacing: 8
+    RowLayout {
+      Layout.fillWidth: true
+      C.Label { text: panel.mode === "create" ? "Add to archive" : panel.mode === "extract" ? "Extract archive" : "7-Zip"; font.bold: true }
+      C.Label { Layout.fillWidth: true; textFormat: Text.PlainText; text: panel.path; elide: Text.ElideMiddle }
+      C.Button { text: panel.job ? "Cancel and close" : "Close"; onClicked: panel.finish() }
+    }
+    ColumnLayout {
+      visible: panel.mode === "create"
+      enabled: !panel.job
+      C.Label { text: panel.sources.length + " selected · original files are kept" }
+      RowLayout {
+        C.Label { text: "Archive name" }
+        C.TextField { id: output; Layout.fillWidth: true; placeholderText: "Archive" }
+        C.Label { text: "." + (panel.browser.sevenFormats[format.currentText] || "7z") }
+      }
+      GridLayout {
+        columns: 2
+        C.Label { text: "Archive format" }
+        C.ComboBox { id: format; model: Object.keys(panel.browser.sevenFormats); onCurrentTextChanged: method.currentIndex = 0 }
+        C.Label { text: "Compression level" }
+        C.ComboBox { id: level; model: ["Default", "0 · Store", "1 · Fastest", "3 · Fast", "5 · Normal", "7 · Maximum", "9 · Ultra"] }
+        C.Label { text: "Method" }
+        C.ComboBox { id: method; model: ["Default"].concat(format.currentText === "7z" ? ["LZMA2","LZMA","PPMd","BZip2","Copy"] : format.currentText === "zip" ? ["Deflate","Deflate64","BZip2","LZMA","PPMd","Copy"] : []) }
+        C.Label { text: "CPU threads (0 = automatic)" }
+        C.SpinBox { id: threads; from: 0; to: 256; editable: true }
+      }
+      C.Button {
+        text: "Create archive"; enabled: !!format.currentText && !!output.text.trim() && !/[\\/]/.test(output.text) && ![".", ".."].includes(output.text)
+        onClicked: {
+          let ext = "." + panel.browser.sevenFormats[format.currentText], name = output.text.trim()
+          panel.path = Model.joinPath(Model.dirname(panel.sources[0]), name.toLowerCase().endsWith(ext) ? name : name + ext)
+          panel.request("create", { sources: panel.sources, format: format.currentText, level: level.currentIndex ? level.currentText[0] : "",
+            threads: threads.value || "", method: method.currentIndex ? method.currentText : "" }, () => {
+            panel.browser.activePane().refresh(); panel.browser.statusText = "Created " + panel.path; panel.finish()
+          })
+        }
+      }
+    }
+    RowLayout {
+      visible: panel.mode !== "create"
+      C.Button { text: "↑"; enabled: !!panel.folder && !panel.job; onClicked: panel.browse(panel.folder.split("/").slice(0,-1).join("/")) }
+      C.Label { Layout.fillWidth: true; textFormat: Text.PlainText; text: panel.kind + "  /" + panel.folder; elide: Text.ElideMiddle }
+      C.Label { text: "⌕" }
+      C.TextField { id: search; placeholderText: "ripgrep"; selectByMouse: true; onTextChanged: debounce.restart() }
+    }
+    C.Label { visible: panel.mode !== "create"; text: "Name   /   Size   /   Packed   /   Modified   /   Method"; opacity: .7 }
+    ListView {
+      id: list
+      visible: panel.mode !== "create"
+      Layout.fillHeight: true; Layout.fillWidth: true; clip: true
+      model: panel.filtered
+      C.ScrollBar.vertical: C.ScrollBar {}
+      delegate: C.ItemDelegate {
+        required property var modelData
+        required property int index
+        width: ListView.view.width; height: 32
+        highlighted: !!panel.chosen["/" + modelData.path]
+        contentItem: RowLayout {
+          C.Label { Layout.fillWidth: true; textFormat: Text.PlainText; text: (modelData.folder ? "▸  " : "") + (search.text ? modelData.path : Model.basename(modelData.path)); elide: Text.ElideMiddle }
+          Repeater {
+            model: [modelData.size ?? "", modelData.packed || "", modelData.modified || "", modelData.method || ""]
+            C.Label { required property int index; required property var modelData; Layout.preferredWidth: [70,70,140,65][index]; textFormat: Text.PlainText; text: String(modelData); elide: Text.ElideRight }
+          }
+        }
+        MouseArea { anchors.fill: parent; enabled: !panel.job
+          onClicked: mouse => panel.selectRow(index, mouse.modifiers)
+          onDoubleClicked: if (modelData.folder) panel.browse(modelData.path)
+        }
+      }
+    }
+    RowLayout {
+      visible: panel.mode !== "create" && !panel.pendingAction && !panel.collision
+      enabled: !panel.job && !!panel.kind
+      C.TextField { id: destination; Layout.fillWidth: true; placeholderText: "Destination folder" }
+      C.Button { text: panel.mode === "extract" ? "Extract all" : "Copy out"; enabled: panel.mode === "extract" || panel.count; onClicked: panel.transfer(false) }
+      C.Button { visible: panel.mode === "view"; text: "Move out"; enabled: panel.mutableArchive && panel.count; onClicked: panel.pendingAction = "move" }
+      C.Button { visible: panel.mode === "view"; text: "Paste files"; enabled: panel.mutableArchive; onClicked: panel.paste() }
+    }
+    RowLayout {
+      visible: !!panel.pendingAction
+      C.Label { Layout.fillWidth: true; text: panel.pendingAction === "add" ? "Add to archive? (" + panel.incoming.length + " items)" : "Move selected members out of this archive?" }
+      C.Button { text: "Cancel"; onClicked: panel.pendingAction = "" }
+      C.Button { text: "Confirm"; onClicked: {
+        const action = panel.pendingAction; panel.pendingAction = ""
+        if (action === "move") panel.transfer(true)
+        else panel.request("add", { sources: panel.incoming }, () => panel.reload(panel.message || "Files added"))
+      } }
+    }
+    ColumnLayout {
+      visible: !!panel.collision
+      C.Label { Layout.fillWidth: true; textFormat: Text.PlainText; elide: Text.ElideMiddle; text: panel.collision ? (panel.collision.folders ? "Choose how folders are handled" : "File exists: " + panel.collision.dest) : "" }
+      RowLayout {
+        Repeater {
+          model: panel.collision && panel.collision.folders ? [["Replace (folders)","overwrite"],["Merge (recursive)","merge"]] : [["Replace","overwrite"],["Keep both","rename"],["Skip","skip"]]
+          C.Button { required property var modelData; text: modelData[0]; onClicked: panel.answer(modelData[1]) }
+        }
+        C.CheckBox { id: applyAll; text: "Do for all"; visible: panel.collision && !panel.collision.folders }
+      }
+    }
+    Item { Layout.fillHeight: true; visible: panel.mode === "create" }
+    C.Label { Layout.fillWidth: true; textFormat: Text.PlainText; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight
+      text: panel.message || (panel.mode === "create" ? "Default delegates to 7-Zip." : panel.filtered.length + " entries · " + panel.count + " selected") }
+  }
+}

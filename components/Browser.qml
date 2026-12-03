@@ -52,6 +52,28 @@ Item {
   property string menuKind: ""
   property string statusText: ""
   property string lnkrBinary: ""
+  readonly property bool sevenEnabled: !!service && boolSetting("sevenZipEnabled", false)
+  property var sevenFormats: ({})
+  property var sevenExtensions: []
+  property string sevenStatus: ""
+  property int sevenGeneration: 0
+  onSevenEnabledChanged: Qt.callLater(probeSeven)
+  function probeSeven() {
+    const generation = ++sevenGeneration
+    sevenFormats = ({}); sevenExtensions = []; sevenStatus = ""
+    if (!sevenEnabled) return
+    service.request({op: "sevenzip", action: "probe"}, {
+      onDone: m => { if (generation === sevenGeneration) { sevenFormats = m.formats; sevenExtensions = m.extensions; refreshEntryMenu() } },
+      onError: m => { if (generation === sevenGeneration) sevenStatus = m.message }
+    })
+  }
+  function sevenAction(action) {
+    const targets = compressTargets(menuEntry)
+    if (!targets.length || !pickAllows(action === "create" ? "compress" : "extract")) return
+    closeMenu()
+    archivePanel.start(action, targets)
+  }
+  ArchivePanel { id: archivePanel; browser: root }
   property bool transfersOpen: false
   property bool transfersMinimized: false
   property bool transfersAutoOpened: false
@@ -1184,6 +1206,14 @@ Item {
       // Ln.kr row: visible only when exactly one file is selected.
       if (p.selectedCount === 1 && !entry.isDir && root.boolSetting("lnkrEnabled", false))
         items.push({ key: "lnkr", label: "", glyph: "", kind: "lnkr" })
+      if (!picking && sevenEnabled && sevenExtensions.length) {
+        const targets = compressTargets(entry)
+        if (targets.length) {
+          const single = targets.length === 1 && !entry.isDir && !entry.isBroken && !entry.isLink
+          const readable = single && (Model.isArchive(entry) || sevenExtensions.includes(entry.name.split(".").pop().toLowerCase()))
+          items.push({ key: "sevenzip", label: "", kind: "sevenzip", readable: readable })
+        }
+      }
       if (entry.isDir)
         items.push({ key: "opentab", label: "Open in new tab", glyph: Icons.actionGlyph("add"), hint: "Ctrl+Enter" })
       else
@@ -3011,7 +3041,8 @@ Item {
             required property int index
             readonly property bool isHeader: modelData.kind === "header"
             readonly property bool isZoom: modelData.kind === "zoom"
-            readonly property bool isLnkr: modelData.kind === "lnkr"
+            readonly property bool isSeven: modelData.kind === "sevenzip"
+            readonly property bool isLnkr: modelData.kind === "lnkr" || isSeven
             readonly property bool highlighted: !modelData.disabled && !isHeader
               && (root.menuCursor === index || (itemHover.hovered && !isZoom))
             width: menuColumn.width
@@ -3145,7 +3176,11 @@ Item {
               spacing: 0
               visible: menuRow.isLnkr
               Repeater {
-                model: [
+                model: menuRow.isSeven ? [
+                  { mode: "extract", label: "7z-ex", first: true, disabled: !menuRow.modelData.readable },
+                  { mode: "create", label: "7z-co", first: false },
+                  { mode: "view", label: "7z-vi", first: false, disabled: !menuRow.modelData.readable }
+                ] : [
                   { mode: "rich", label: "link", first: true },
                   { mode: "safe", label: "safe", first: false },
                   { mode: "make", label: "make", first: false }
@@ -3166,15 +3201,18 @@ Item {
                     textFormat: Text.PlainText
                     text: modelData.label
                     color: lnkrItemHover.hovered ? Color.menu.selectedText : Color.menu.text
+                    opacity: modelData.disabled ? 0.35 : 1
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     anchors.verticalCenter: parent.verticalCenter
                     HoverHandler { id: lnkrItemHover }
                     MouseArea {
                       anchors.fill: parent
+                      enabled: !modelData.disabled
                       onClicked: function (mouse) {
                         var copyOnly = (mouse.modifiers & Qt.ShiftModifier) !== 0
-                        root.runLnkr(modelData.mode, copyOnly)
+                        if (menuRow.isSeven) root.sevenAction(modelData.mode)
+                        else root.runLnkr(modelData.mode, copyOnly)
                       }
                     }
                   }
@@ -4224,6 +4262,17 @@ Item {
                     font.pixelSize: Style.font.caption
                   }
                 }
+                Column {
+                  width: settingsColumn.width
+                  visible: root.settingsSection === "sevenzip"
+                  Toggle {
+                    width: parent.width
+                    label: "Enable 7-Zip"
+                    description: root.sevenStatus || "Browse, extract and create archives with the installed 7zip package"
+                    checked: root.sevenEnabled
+                    onClicked: root.applySettingNow("sevenZipEnabled", !checked)
+                  }
+                }
               }
             }
           }
@@ -4615,7 +4664,8 @@ Item {
       { key: "commands", label: "Commands" },
       { key: "bar", label: "Bar and trash" },
       { key: "drives", label: "Drives" },
-      { key: "linkoder", label: "Linkoder" }
+      { key: "linkoder", label: "Linkoder" },
+      { key: "sevenzip", label: "7-Zip" }
     ]
   }
 

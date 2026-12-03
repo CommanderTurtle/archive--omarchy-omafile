@@ -817,7 +817,7 @@ def op_resolve(req):
             info["applyAll"] = apply_all
             info["event"].set()
 
-def op_copy_move(req, cancel_event, is_move):
+def op_copy_move(req, cancel_event, is_move, complete=send_done):
     req_id = req["id"]
     sources = req.get("sources") or []
     dest = req.get("dest")
@@ -1149,7 +1149,7 @@ def op_copy_move(req, cancel_event, is_move):
     finally:
         os.close(dest_fd)
     emit_progress("", force=True)
-    send_done(req_id, copied=copied, skipped=skipped, errors=errors, created=created)
+    complete(req_id, copied=copied, skipped=skipped, errors=errors, created=created)
 
 def xdg_data_home_bytes():
     v = os.environ.get("XDG_DATA_HOME")
@@ -4750,7 +4750,52 @@ def op_lnkrkill(req):
     send_done(req["id"])
 
 
+_archive_locks = [threading.Lock() for _ in range(32)]
+
+
+def op_sevenzip(req, event):
+    import sevenzip
+    req_id = req["id"]
+    binary = "/usr/bin/7z"
+    if req.get("action") == "probe":
+        package = subprocess.run([trusted_program("pacman"), "-Q", "7zip"], env=trusted_env(),
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        if package.returncode or not os.access(binary, os.X_OK):
+            send_error(req_id, "ENOENT", "Install the 7zip package to enable archive tools")
+            return
+    class Reported(Exception):
+        pass
+    state = {"hasFolders": any(os.path.isdir(p) for p in req.get("sources", []))}
+    def conflict(src, name, directory, file_over_folder):
+        return resolve_conflict(req_id, event, src, name, b"", "ask", state, directory, file_over_folder=file_over_folder)
+    def deliver(paths, dest):
+        result = []
+        op_copy_move({"id": req_id, "sources": list(map(str, paths)), "dest": str(dest)}, event, True,
+                     lambda _, **fields: result.append(fields))
+        if not result:
+            raise Reported()
+        return result[0]
+    lock = _archive_locks[hash(os.path.realpath(req.get("path") or ".")) % len(_archive_locks)]
+    try:
+        if not lock.acquire(blocking=False):
+            raise sevenzip.ArchiveError("Another archive operation is running; try again")
+        try:
+            result = sevenzip.process(binary, req, event, conflict, deliver)
+        finally:
+            lock.release()
+        rows = result.pop("rows", [])
+        for start in range(0, len(rows), 256):
+            sevenzip.checked(event)
+            emit({"id": req_id, "t": "entries", "rows": rows[start:start+256]})
+        send_done(req_id, **result)
+    except Reported:
+        pass
+    except (ValueError, OSError) as e:
+        send_error(req_id, "ECANCELED" if event.is_set() else "E7ZIP", str(e))
+
+
 CANCELLABLE_OPS = {
+    "sevenzip": op_sevenzip,
     "list": op_list,
     "search": op_search,
     "du": op_du,

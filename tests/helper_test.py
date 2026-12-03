@@ -424,20 +424,21 @@ class PrivilegedOwnershipTests(HelperTestCase):
         done = self.terminal(msgs)
         self.assertEqual(done["t"], "done")
         self.assertEqual(done["changed"], 2, "the tool reports how many paths changed")
-        self.assertEqual(self.argv(), [self.path("fake-pkexec"), "-h", "-c",
+        self.assertEqual(self.argv(), [self.path("fake-pkexec"), "-c",
                                        "--from=%d:%d" % (os.geteuid(), os.getegid()),
-                                       "%d:%d" % (uid, gid), "--", target])
+                                       "%d:%d" % (uid, gid), "--", "/proc/self/fd/0"])
 
     def test_privileged_chown_of_a_group_alone_names_only_the_group(self):
-        target = self.file("mine.txt")
+        target = self.path("folder")
+        os.mkdir(target)
         self.fake()
         gid = grp.getgrgid(os.getegid()).gr_gid
         msgs = self.helper.call({"id": self.next_id(), "op": "chown", "path": target,
                                  "group": str(gid), "privileged": True, "recursive": True})
         self.assertEqual(self.terminal(msgs)["t"], "done")
-        self.assertEqual(self.argv(), [self.path("fake-pkexec"), "-h", "-c",
-                                       "--from=%d:%d" % (os.geteuid(), os.getegid()), "-R",
-                                       ":%d" % gid, "--", target])
+        self.assertEqual(self.argv(), [self.path("fake-pkexec"), "-h", "-R", "-c",
+                                       "--from=%d:%d" % (os.geteuid(), os.getegid()),
+                                       ":%d" % gid, "--", "/proc/self/fd/0/."])
 
     def test_a_cancelled_authentication_is_reported_as_such(self):
         target = self.file("mine.txt")
@@ -456,6 +457,21 @@ class PrivilegedOwnershipTests(HelperTestCase):
         err = self.terminal(msgs)
         self.assertEqual(err["code"], "EPERM")
         self.assertEqual(err["message"], "chown: invalid user: 'nobody'")
+
+    def test_a_chown_failure_names_the_item_rather_than_the_handle(self):
+        target = self.file("mine.txt")
+        self.fake(code=1, stderr="chown: changing ownership of '/proc/self/fd/0': Read-only file system\n", lines=0)
+        msgs = self.helper.call({"id": self.next_id(), "op": "chown", "path": target,
+                                 "owner": "1000", "privileged": True})
+        self.assertEqual(self.terminal(msgs)["message"],
+                         "chown: changing ownership of '%s': Read-only file system" % target)
+        folder = self.path("folder")
+        os.mkdir(folder)
+        self.fake(code=1, stderr="chown: changing ownership of '/proc/self/fd/0/./a': Read-only file system\n", lines=0)
+        msgs = self.helper.call({"id": self.next_id(), "op": "chown", "path": folder,
+                                 "owner": "1000", "privileged": True, "recursive": True})
+        self.assertEqual(self.terminal(msgs)["message"],
+                         "chown: changing ownership of '%s/a': Read-only file system" % folder)
 
     def test_an_unknown_owner_is_refused_before_any_prompt(self):
         target = self.file("mine.txt")

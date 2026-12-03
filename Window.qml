@@ -110,9 +110,10 @@ Item {
     var next = windowSlots.slice()
     next.splice(index, 1)
     delete slotPayloads[slot]
+    delete browsers[slot]
     setSlots(next)
-    if (next.length === 0 && !closingFromHost) requestClose()
     host.updateUiVisible()
+    if (next.length === 0 && !closingFromHost) requestClose()
   }
 
   function open(payloadJson) {
@@ -148,6 +149,7 @@ Item {
   function close() {
     closingFromHost = true
     shown = false
+    browsers = ({})
     setSlots([])
     slotPayloads = ({})
     closingFromHost = false
@@ -192,12 +194,16 @@ Item {
     id: browserComponent
 
     Browser {
+      id: browser
       property var windowSlot: null
       shell: host.shell
       manifest: host.manifest
       service: host.service
-      onDismissRequested: windowSlot === null ? host.requestClose() : host.closeWindow(windowSlot)
-      onCloseRequested: windowSlot === null ? host.close() : host.closeWindow(windowSlot)
+      function closeOwnSlot() {
+        if (host.browsers[windowSlot] === browser) host.closeWindow(windowSlot)
+      }
+      onDismissRequested: windowSlot === null ? host.requestClose() : Qt.callLater(browser.closeOwnSlot)
+      onCloseRequested: windowSlot === null ? host.close() : Qt.callLater(browser.closeOwnSlot)
     }
   }
 
@@ -216,15 +222,17 @@ Item {
       implicitHeight: 720
       minimumSize: Qt.size(640, 420)
 
-      onVisibleChanged: {
-        if (visible) return
-        if (host.closingFromHost || host.switchingSurface || host.asPopup) return
-        host.closeWindow(slot)
+      // Removing the row destroys this native window. Let Qt finish delivering
+      // its hide event first; a queued method dies with its original delegate.
+      function finishNativeClose() {
+        if (!visible && !host.closingFromHost && !host.switchingSurface && !host.asPopup
+            && (!host.browsers[slot] || host.browsers[slot] === windowLoader.item))
+          host.closeWindow(slot)
       }
-
-      Component.onDestruction: delete host.browsers[slot]
+      onVisibleChanged: if (!visible) Qt.callLater(window.finishNativeClose)
 
       Loader {
+        id: windowLoader
         anchors.fill: parent
         sourceComponent: browserComponent
         onLoaded: {

@@ -297,6 +297,7 @@ Item {
   function flushProgress(id) {
     var pending = _progressPending
     var pendingProgress = pending[id]
+    if (id !== undefined && pendingProgress === undefined) return
     if (id === undefined) _progressPending = ({})
     else delete _progressPending[id]
     var ids = id === undefined ? Object.keys(pending) : [id]
@@ -319,9 +320,7 @@ Item {
 
   function releasePending(id) {
     delete _progressPending[id]
-    var next = {}
-    for (var k in _pending) if (Number(k) !== Number(id)) next[k] = _pending[k]
-    _pending = next
+    delete _pending[id]
   }
 
   function listDirectory(path, hidden, onChunk, onDone, onError) {
@@ -395,17 +394,24 @@ Item {
   }
 
   property var thumbExts: ({})
-  property var _thumbCache: ({})
+  property var _thumbCache: new Map()
   property var _thumbWaiting: ({})
 
-  property var _countCache: ({})
+  property var _countCache: new Map()
+
+  // These are lookup hints for a long-lived shell, not a catalog of every
+  // path and mtime ever visited. Eviction changes no files or thumbnails.
+  function rememberLookup(cache, key, value) {
+    cache.set(key, value)
+    if (cache.size > 4096) cache.delete(cache.keys().next().value)
+  }
 
   function itemCounts(paths, mtimes, hidden, onResult) {
     var ready = {}
     var missing = []
     for (var i = 0; i < paths.length; i++) {
       var key = (hidden ? "h|" : "v|") + mtimes[i] + "|" + paths[i]
-      if (_countCache[key] !== undefined) ready[paths[i]] = _countCache[key]
+      if (_countCache.has(key)) ready[paths[i]] = _countCache.get(key)
       else missing.push(i)
     }
     if (Object.keys(ready).length > 0) onResult(ready)
@@ -418,7 +424,7 @@ Item {
         for (var j = 0; j < missing.length; j++) {
           var p = paths[missing[j]]
           if (got[p] === undefined) continue
-          root._countCache[(hidden ? "h|" : "v|") + mtimes[missing[j]] + "|" + p] = Number(got[p])
+          root.rememberLookup(root._countCache, (hidden ? "h|" : "v|") + mtimes[missing[j]] + "|" + p, Number(got[p]))
         }
         onResult(got)
       }
@@ -446,8 +452,8 @@ Item {
 
   function thumbnailFor(path, mtime, bucket, onReady) {
     var key = bucket + "|" + mtime + "|" + path
-    if (_thumbCache[key] !== undefined) {
-      onReady(_thumbCache[key])
+    if (_thumbCache.has(key)) {
+      onReady(_thumbCache.get(key))
       return null
     }
     var ticket = { key: key, onReady: onReady, released: false }
@@ -470,7 +476,7 @@ Item {
     var waiting = _thumbWaiting[key]
     if (!waiting) return
     delete _thumbWaiting[key]
-    if (remember) _thumbCache[key] = result
+    if (remember) rememberLookup(_thumbCache, key, result)
     for (var i = 0; i < waiting.tickets.length; i++) {
       var ticket = waiting.tickets[i]
       if (!ticket.released) ticket.onReady(result)

@@ -207,5 +207,126 @@ class CopyTreeTests(CopyFixture):
         self.assertFalse(os.path.exists(base))
 
 
+class SymlinkDestinationTests(CopyFixture):
+    def setUp(self):
+        super().setUp()
+        with open(self.path("shared", "report.txt"), "w") as f:
+            f.write("report")
+
+    def test_a_copy_into_a_linked_folder_lands_in_the_folder(self):
+        os.symlink(self.path("dest"), self.path("linked"))
+        done = self.run_op([self.path("shared", "report.txt")], self.path("linked"))
+        self.assertEqual(done["t"], "done")
+        self.assertEqual(done["errors"], [])
+        with open(self.path("dest", "report.txt")) as f:
+            self.assertEqual(f.read(), "report")
+
+    def test_a_move_into_a_linked_folder_lands_and_removes_the_source(self):
+        os.symlink("dest", self.path("linked"))
+        done = self.run_op([self.path("shared", "report.txt")], self.path("linked"), is_move=True)
+        self.assertEqual(done["errors"], [])
+        self.assertTrue(os.path.exists(self.path("dest", "report.txt")))
+        self.assertFalse(os.path.exists(self.path("shared", "report.txt")))
+
+    def test_a_link_to_a_file_is_not_a_destination(self):
+        os.symlink(self.path("private", "victim.txt"), self.path("linked"))
+        done = self.run_op([self.path("shared", "report.txt")], self.path("linked"))
+        self.assertEqual(done["t"], "error")
+        self.assertEqual(done["code"], "EINVAL")
+        with open(self.path("private", "victim.txt")) as f:
+            self.assertEqual(f.read(), "keep me")
+
+    def test_a_link_omafile_does_not_trust_is_still_refused(self):
+        os.symlink(self.path("dest"), self.path("linked"))
+        self.helper.link_trusted = lambda *args: False
+        done = self.run_op([self.path("shared", "report.txt")], self.path("linked"))
+        self.assertEqual(done["t"], "error")
+        self.assertEqual(done["code"], "ELOOP")
+        self.assertEqual(os.listdir(self.path("dest")), [])
+
+    def test_a_linked_folder_swapped_after_the_check_is_not_written(self):
+        os.symlink(self.path("dest"), self.path("linked"))
+        real = self.helper.open_dir_safely
+
+        def swapping(path_bytes, *args, **kwargs):
+            if path_bytes == os.fsencode(self.path("linked")) and not swapping.done:
+                swapping.done = True
+                os.unlink(self.path("linked"))
+                os.symlink(self.path("private"), self.path("linked"))
+            return real(path_bytes, *args, **kwargs)
+
+        swapping.done = False
+        self.helper.open_dir_safely = swapping
+        done = self.run_op([self.path("shared", "report.txt")], self.path("linked"))
+        self.assertEqual(done["t"], "error")
+        self.assertEqual(done["code"], "ESTALE")
+        self.assertEqual(os.listdir(self.path("dest")), [])
+        self.assertFalse(os.path.exists(self.path("private", "report.txt")))
+
+
+class PlainCopyOs:
+    def __init__(self, real, write_size):
+        self.real = real
+        self.write_size = write_size
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def copy_file_range(self, *args, **kwargs):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    def write(self, fd, data):
+        return self.real.write(fd, bytes(data)[:self.write_size(len(data))])
+
+
+class ShortWriteTests(CopyFixture):
+    def big_file(self, name):
+        data = os.urandom(3 * 1024 * 1024 + 123)
+        with open(self.path("shared", name), "wb") as f:
+            f.write(data)
+        return data
+
+    def test_short_writes_still_copy_every_byte(self):
+        data = self.big_file("movie.bin")
+        self.helper.os = PlainCopyOs(os, lambda wanted: min(wanted, 4096))
+        try:
+            done = self.run_op([self.path("shared", "movie.bin")], self.path("dest"))
+        finally:
+            self.helper.os = os
+        self.assertEqual(done["errors"], [])
+        with open(self.path("dest", "movie.bin"), "rb") as f:
+            self.assertEqual(f.read(), data)
+
+    def test_a_write_that_stops_keeps_the_source_of_a_cross_drive_move(self):
+        data = self.big_file("movie.bin")
+        budget = [1024 * 1024 + 7]
+
+        def stalling(wanted):
+            allowed = min(wanted, budget[0])
+            budget[0] -= allowed
+            return allowed
+
+        real_noreplace = self.helper.rename_noreplace
+
+        def cross_drive(*args, **kwargs):
+            if os.fsencode(args[0]).startswith(b".omafile-part-"):
+                return real_noreplace(*args, **kwargs)
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        self.helper.os = PlainCopyOs(os, stalling)
+        self.helper.rename_noreplace = cross_drive
+        try:
+            done = self.run_op([self.path("shared", "movie.bin")], self.path("dest"), is_move=True)
+        finally:
+            self.helper.os = os
+            self.helper.rename_noreplace = real_noreplace
+        self.assertEqual(len(done["errors"]), 1)
+        with open(self.path("shared", "movie.bin"), "rb") as f:
+            self.assertEqual(f.read(), data, "the source is kept whole")
+        self.assertFalse(os.path.exists(self.path("dest", "movie.bin")), "no truncated copy is published")
+        self.assertEqual([n for n in os.listdir(self.path("dest")) if n.startswith(".omafile-part-")], [],
+                         "and the partial file is cleaned up")
+
+
 if __name__ == "__main__":
     unittest.main()

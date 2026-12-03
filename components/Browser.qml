@@ -405,6 +405,7 @@ Item {
   }
 
   Component.onDestruction: {
+    cancelPreviewRead()
     if (pickerRequest) answerPick({ ok: false })
   }
 
@@ -1600,20 +1601,16 @@ Item {
       go()
     }
   }
-  function lnkrKill() {
-    service.request({ op: "lnkrkill" }, {})
-  }
   function lnkrOpen(url, mode) {
     if (url.length > 120000) {
       service.request({ op: "lnkrclipboard", text: url }, {
-        onDone: function () { statusText = "Ln.kr: " + mode + " copied"; lnkrKill() },
+        onDone: function () { statusText = "Ln.kr: " + mode + " copied" },
         onError: function (msg) { statusText = "Ln.kr: " + (typeof msg === "string" ? msg : "clipboard failed") }
       })
       return
     }
     Quickshell.execDetached(["/bin/sh", "-c", "WS=$(hyprctl activeworkspace 2>/dev/null | awk '{print $2}'); H=$(hyprctl windows 2>/dev/null | grep -i helium | grep -c \"$WS\" 2>/dev/null); if [ \"${H:-0}\" -gt 0 ]; then exec helium-browser \"$1\"; else exec helium-browser --new-window \"$1\"; fi", "_", url])
     statusText = "Ln.kr: " + mode + " opened"
-    lnkrKill()
   }
   function runLnkr(mode, copyOnly) {
     var entry = menuEntry
@@ -1644,16 +1641,17 @@ Item {
   property real previewZoom: 1
   property real previewPanX: 0
   property real previewPanY: 0
-  function onPreviewEntryChanged() {
-    previewZoom = 1
-    previewPanX = 0
-    previewPanY = 0
-  }
   property string previewText: ""
   property bool previewBinary: false
   property bool previewTruncated: false
   property bool previewLoading: false
   property int previewToken: 0
+  property int previewReadId: 0
+  function cancelPreviewRead() {
+    ++previewToken
+    if (previewReadId && service) service.cancel(previewReadId)
+    previewReadId = 0
+  }
   property real previewVolume: 1
   property bool previewMuted: false
   function previewThumbable() {
@@ -1673,7 +1671,8 @@ Item {
 
   function showPreview(entry) {
     if (!entry) return
-    var token = ++previewToken
+    cancelPreviewRead()
+    var token = previewToken
     previewEntry = entry
     previewText = ""
     previewBinary = false
@@ -1682,17 +1681,20 @@ Item {
     previewOpen = true
     if (Model.previewKind(entry) !== "text" || !service) return
     previewLoading = true
-    service.peekFile(entry.path, 262144, function (m) {
+    var id = service.peekFile(entry.path, 262144, function (m) {
       if (token !== root.previewToken) return
+      root.previewReadId = 0
       root.previewLoading = false
       root.previewText = String(m.text || "")
       root.previewBinary = m.binary === true
       root.previewTruncated = m.truncated === true
     }, function (m) {
       if (token !== root.previewToken) return
+      root.previewReadId = 0
       root.previewLoading = false
       root.previewBinary = true
     })
+    if (previewLoading && token === previewToken) previewReadId = id || 0
   }
 
   function togglePreview() {
@@ -1701,7 +1703,7 @@ Item {
   }
 
   function closePreview() {
-    previewToken++
+    cancelPreviewRead()
     previewOpen = false
     previewEntry = null
     previewText = ""

@@ -29,7 +29,7 @@ Column {
   readonly property bool isOwner: info && identity ? info.uid === identity.uid : false
   readonly property bool canChmod: info !== null && !info.error && !isLink && (isOwner || isRoot)
   readonly property bool canChown: isRoot && !isLink
-  readonly property int originalBits: info ? (Number(info.mode) & 511) : 0
+  readonly property int originalBits: info ? (Number(info.mode) & 4095) : 0
   readonly property int specialBits: info ? ((Number(info.mode) >> 9) & 7) : 0
 
   property int editBits: 0
@@ -45,8 +45,11 @@ Column {
   property bool inheritOpen: false
   property bool confirmOpen: false
   onEntryChanged: {
+    busy = false
     choosingOpener = false
     errorText = ""
+    inheritNotice = ""
+    probeFoldersAbove()
   }
 
   readonly property bool modeDirty: editBits !== originalBits
@@ -58,17 +61,20 @@ Column {
 
   onInfoChanged: resetEdits()
 
+  onIdentityChanged: probeFoldersAbove()
+  onTabChanged: probeFoldersAbove()
+
   function resetEdits() {
-    editBits = info ? (Number(info.mode) & 511) : 0
+    editBits = info ? (Number(info.mode) & 4095) : 0
     editGroup = info ? String(info.group || "") : ""
     editOwner = info ? String(info.owner || "") : ""
+    inheritNotice = ""
     recursive = false
     ownerMenuOpen = false
     groupMenuOpen = false
     inheritOpen = false
     confirmOpen = false
   }
-  // Any time the inherit row closes, the next opening starts empty.
   onInheritOpenChanged: if (!inheritOpen && typeof inheritPathField !== "undefined") inheritPathField.text = ""
 
   function bitFor(row, col) {
@@ -78,7 +84,50 @@ Column {
   function toggleBit(row, col) {
     if (!canChmod || busy) return
     errorText = ""
+    inheritNotice = ""
     editBits = editBits ^ bitFor(row, col)
+  }
+
+  function specialBit(index) {
+    return [2048, 1024, 512][index]
+  }
+
+  function toggleSpecial(bit) {
+    if (!canChmod || busy) return
+    errorText = ""
+    inheritNotice = ""
+    editBits = editBits ^ bit
+  }
+
+  readonly property string modeDigits: {
+    var text = Model.formatOctal(editBits)
+    return text.length >= 4 ? text : "0" + text
+  }
+
+  function templatedBits(from) {
+    var nine = Number(from.mode) & 511
+    var out = nine
+    var took = []
+    var left = []
+    var dir = entry !== null && entry.isDir === true
+    if ((Number(from.mode) & 2048) !== 0) left.push("setuid, which the first write drops")
+    if ((Number(from.mode) & 1024) !== 0) {
+      if (dir) { out = out | 1024; took.push("setgid") }
+      else left.push("setgid, which only holds on a folder")
+    }
+    if ((Number(from.mode) & 512) !== 0) {
+      if (dir && (nine & 18) !== 0) { out = out | 512; took.push("the sticky bit") }
+      else left.push("the sticky bit, which only belongs where others can write")
+    }
+    return { bits: out, took: took, left: left }
+  }
+
+  function templateNotice(copy) {
+    var text = "Copied " + (Model.formatOctal(copy.bits).length >= 4
+      ? Model.formatOctal(copy.bits) : "0" + Model.formatOctal(copy.bits))
+    if (copy.took.length > 0) text = text + ", including " + copy.took.join(" and ")
+    if (copy.left.length > 0) text = text + "; left out " + copy.left.join(" and ")
+    return text
   }
 
   function uniqueNames(lists) {
@@ -101,8 +150,6 @@ Column {
     return out
   }
 
-  // Only root may hand an item to somebody else, so every other owner choice
-  // waits on an authentication.
   function ownerOptions() {
     return optionList(uniqueNames([
       identity && identity.users ? identity.users : [],
@@ -111,8 +158,6 @@ Column {
     ]), function () { return !canChown })
   }
 
-  // The account's own groups come first and can be set outright by the owner.
-  // The rest are listed too, dimmed, because they need an authentication.
   function groupSettable(name) {
     if (!canChmod) return false
     if (isRoot) return true
@@ -131,8 +176,59 @@ Column {
   readonly property bool ownerNeedsAuth: ownerDirty && !canChown
   readonly property bool groupNeedsAuth: groupDirty && !groupSettable(editGroup)
 
+  property string guardFolder: ""
+  property int guardRevision: 0
+  property string inheritNotice: ""
+
+  readonly property bool pathGuarded: guardFolder !== "" && !canChown
+  readonly property bool ownerChangeEnabled: !isLink && (guardFolder === "" || canChown)
+  readonly property bool groupChangeEnabled: !isLink && (guardFolder === "" || canChmod
+    && (isRoot || (identity && identity.groups ? identity.groups.length > 0 : false)))
+
+  function foldersAbove(path) {
+    var out = []
+    var dir = Model.dirname(path)
+    while (out.indexOf(dir) < 0) {
+      out.push(dir)
+      if (dir === "/") break
+      dir = Model.dirname(dir)
+    }
+    return out
+  }
+
+  function probeFoldersAbove() {
+    var revision = ++guardRevision
+    guardFolder = ""
+    if (tab !== "security" || !service || !entry || !identity || isRoot) return
+    var folders = foldersAbove(String(entry.path || ""))
+    if (folders.length === 0) return
+    var home = String(Quickshell.env("HOME") || "")
+    service.statPaths(folders, function (items) {
+      if (revision !== panel.guardRevision) return
+      for (var i = 0; items && i < items.length; i++) {
+        var st = items[i]
+        if (!st || st.error) continue
+        var uid = Number(st.uid)
+        if (uid !== 0 && (!identity || uid !== Number(identity.uid))) {
+          panel.guardFolder = showFolder(String(st.path || ""), home)
+          return
+        }
+        var mode = Number(st.mode)
+        if ((mode & 18) !== 0 && (mode & 512) === 0) {
+          panel.guardFolder = showFolder(String(st.path || ""), home)
+          return
+        }
+      }
+    })
+  }
+
+  function showFolder(path, home) {
+    return home !== "" && path.indexOf(home + "/") === 0 ? "~" + path.substring(home.length) : path
+  }
+
   function chooseOwner(name) {
     errorText = ""
+    inheritNotice = ""
     ownerMenuOpen = false
     editOwner = name
     confirmOpen = ownerDirty || groupDirty
@@ -140,6 +236,7 @@ Column {
 
   function chooseGroup(name) {
     errorText = ""
+    inheritNotice = ""
     groupMenuOpen = false
     editGroup = name
     confirmOpen = ownerDirty || groupDirty
@@ -151,8 +248,6 @@ Column {
     return Model.resolveTargetPath(inheritPathField.text, Model.dirname(String(entry.path || "")), home)
   }
 
-  // Copy the permissions of another object into the pending edits, which then
-  // go through the same Are you sure? step as an owner or group change.
   function inheritFrom() {
     if (!service || !entry || busy) return
     var source = inheritSource()
@@ -160,16 +255,22 @@ Column {
       errorText = "Enter the path to copy permissions from"
       return
     }
+    var target = entry
     busy = true
     errorText = ""
     service.statPaths([source], function (items) {
+      if (panel.entry !== target) return
       panel.busy = false
       var from = items && items.length > 0 ? items[0] : null
       if (!from || from.error) {
         panel.errorText = "Could not read " + Model.basename(source)
         return
       }
-      if (panel.canChmod) panel.editBits = Number(from.mode) & 511
+      var copy = panel.templatedBits(from)
+      if (panel.canChmod) {
+        panel.editBits = copy.bits
+        panel.inheritNotice = panel.templateNotice(copy)
+      }
       panel.editOwner = String(from.owner || panel.editOwner)
       panel.editGroup = String(from.group || panel.editGroup)
       panel.inheritOpen = false
@@ -195,29 +296,58 @@ Column {
     applied()
   }
 
+  function withNote(reason, note) {
+    var text = String(reason || "Could not apply the change")
+    return (/[.!?]$/.test(text) ? text + " " : text + ". ") + note
+  }
+
   function apply() {
     if (!service || !entry || busy || !dirty) return
     busy = true
     errorText = ""
     var path = entry.path
+    var target = entry
+    var owner = ownerDirty ? editOwner : ""
+    var group = groupDirty ? editGroup : ""
+    var tree = recursive && entry.isDir
     var privileged = ownerNeedsAuth || groupNeedsAuth
+    var written = null
     var finish = function () {
+      if (panel.entry !== target) return
       busy = false
       applied()
     }
+    var failHere = function (m) {
+      if (panel.entry === target) panel.fail(m)
+    }
+    var ownerFailed = function (m) {
+      if (written === null) {
+        failHere(m)
+        return
+      }
+      var reason = (m && m.message) || (m && m.code) || ""
+      if (tree) {
+        failHere({ message: panel.withNote(reason, "The permission bits were already written.") })
+        return
+      }
+      service.changeMode(path, written.clear, written.set, false,
+        function () { failHere({ message: panel.withNote(reason, "The permission bits were put back.") }) },
+        function () { failHere({ message: panel.withNote(reason, "The permission bits were written and could not be put back.") }) })
+    }
     var changeOwnerNow = function () {
-      if (!groupDirty && !ownerDirty) {
+      if (!group && !owner) {
         finish()
         return
       }
-      service.changeOwner(path, ownerDirty ? editOwner : "", groupDirty ? editGroup : "",
-        recursive && entry.isDir, privileged, finish, panel.fail)
+      service.changeOwner(path, owner, group,
+        tree, privileged, finish, ownerFailed)
     }
-    // The mode goes first: once ownership has moved, this account may no
-    // longer be allowed to change the bits at all.
     if (modeDirty) {
       var change = Model.modeChange(originalBits, editBits)
-      service.changeMode(path, change.set, change.clear, recursive && entry.isDir, changeOwnerNow, panel.fail)
+      service.changeMode(path, change.set, change.clear, tree, function () {
+        written = change
+        changeOwnerNow()
+      }, failHere)
     } else changeOwnerNow()
   }
 
@@ -477,7 +607,8 @@ Column {
       Text {
         objectName: "ownerValue"
         textFormat: Text.PlainText
-        width: parent.width - panel.labelWidth - ownerChangeButton.implicitWidth - Style.space(20)
+        width: parent.width - panel.labelWidth - (panel.ownerChangeEnabled ? ownerChangeButton.implicitWidth : ownerChangeLabel.implicitWidth)
+          - Style.space(20)
         anchors.verticalCenter: parent.verticalCenter
         text: panel.editOwner !== "" ? panel.editOwner : (panel.info ? String(panel.info.owner || "") : "")
         color: panel.ownerDirty ? Color.accent : panel.fg
@@ -489,6 +620,7 @@ Column {
       Button {
         id: ownerChangeButton
         objectName: "ownerChangeButton"
+        visible: panel.ownerChangeEnabled
         anchors.verticalCenter: parent.verticalCenter
         text: panel.ownerMenuOpen ? "Close" : "Change"
         bordered: true
@@ -497,11 +629,23 @@ Column {
           panel.ownerMenuOpen = !panel.ownerMenuOpen
         }
       }
+
+      Text {
+        objectName: "ownerChangeLabel"
+        textFormat: Text.PlainText
+        visible: !panel.ownerChangeEnabled
+        text: "Change N/A"
+        color: panel.dim
+        font.family: Style.font.family
+        font.pixelSize: Style.font.bodySmall
+        anchors.verticalCenter: parent.verticalCenter
+      }
     }
 
     ChoiceList {
       objectName: "ownerChoices"
       width: parent.width
+      guard: panel.pathGuarded
       visible: panel.ownerMenuOpen
       options: panel.ownerMenuOpen ? panel.ownerOptions() : []
       emptyLabel: "No other accounts to list"
@@ -539,7 +683,8 @@ Column {
       Text {
         objectName: "groupValue"
         textFormat: Text.PlainText
-        width: parent.width - panel.labelWidth - groupChangeButton.implicitWidth - Style.space(20)
+        width: parent.width - panel.labelWidth - (panel.groupChangeEnabled ? groupChangeButton.implicitWidth : groupChangeLabel.implicitWidth)
+          - Style.space(20)
         anchors.verticalCenter: parent.verticalCenter
         text: panel.editGroup !== "" ? panel.editGroup : (panel.info ? String(panel.info.group || "") : "")
         color: panel.groupDirty ? Color.accent : panel.fg
@@ -551,6 +696,7 @@ Column {
       Button {
         id: groupChangeButton
         objectName: "groupChangeButton"
+        visible: panel.groupChangeEnabled
         anchors.verticalCenter: parent.verticalCenter
         text: panel.groupMenuOpen ? "Close" : "Change"
         bordered: true
@@ -559,16 +705,29 @@ Column {
           panel.groupMenuOpen = !panel.groupMenuOpen
         }
       }
+
+      Text {
+        objectName: "groupChangeLabel"
+        textFormat: Text.PlainText
+        visible: !panel.groupChangeEnabled
+        text: "Change N/A"
+        color: panel.dim
+        font.family: Style.font.family
+        font.pixelSize: Style.font.bodySmall
+        anchors.verticalCenter: parent.verticalCenter
+      }
     }
 
     ChoiceList {
       objectName: "groupChoices"
       width: parent.width
+      guard: panel.pathGuarded
       visible: panel.groupMenuOpen
       options: panel.groupMenuOpen ? panel.groupOptions() : []
       emptyLabel: "No other groups to list"
       onPicked: function (value) { panel.chooseGroup(value) }
     }
+
 
     Text {
       objectName: "groupNote"
@@ -624,6 +783,7 @@ Column {
             font.pixelSize: Style.font.caption
           }
         }
+
       }
 
       Repeater {
@@ -692,6 +852,90 @@ Column {
           }
         }
       }
+      Row {
+        width: parent.width
+        spacing: Style.space(10)
+        height: Style.space(22)
+
+        Text {
+          objectName: "specialBitsHeader"
+          textFormat: Text.PlainText
+          width: panel.labelWidth
+          anchors.verticalCenter: parent.verticalCenter
+          text: "Special"
+          color: panel.dim
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Repeater {
+          model: ["Setuid", "Setgid", "Sticky"]
+
+          delegate: Text {
+            required property string modelData
+            textFormat: Text.PlainText
+            width: matrix.cellWidth - Style.space(10) * 2 / 3
+            horizontalAlignment: Text.AlignHCenter
+            text: modelData
+            color: panel.dim
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+        }
+      }
+
+      Row {
+        id: specialBitsRow
+        width: parent.width
+        spacing: Style.space(10)
+        height: Style.space(26)
+
+        Item { width: panel.labelWidth; height: 1 }
+
+        Repeater {
+          model: ["Setuid", "Setgid", "Sticky"]
+
+          delegate: Item {
+            id: specialCell
+            required property int index
+            readonly property int bit: panel.specialBit(specialCell.index)
+            readonly property bool on: (panel.editBits & bit) !== 0
+            readonly property bool changed: ((panel.originalBits & bit) !== 0) !== on
+            width: matrix.cellWidth - Style.space(10) * 2 / 3
+            height: specialBitsRow.height
+
+            Rectangle {
+              objectName: "specialBit"
+              anchors.centerIn: parent
+              width: Style.space(18)
+              height: Style.space(18)
+              radius: Math.min(Style.cornerRadius, Style.space(5))
+              color: specialCell.on ? Color.accent : "transparent"
+              opacity: panel.canChmod ? 1 : 0.5
+              border.width: Math.max(1, Style.space(1))
+              border.color: specialCell.changed ? Color.accent : Util.alpha(panel.fg, 0.4)
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                visible: specialCell.on
+                text: "\u2713"
+                color: Color.popups.background
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+              }
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              enabled: panel.canChmod
+              cursorShape: panel.canChmod ? Qt.PointingHandCursor : Qt.ArrowCursor
+              onClicked: panel.toggleSpecial(specialCell.bit)
+            }
+          }
+        }
+      }
     }
 
     Row {
@@ -711,7 +955,7 @@ Column {
         objectName: "modeText"
         textFormat: Text.PlainText
         width: parent.width - panel.labelWidth - Style.space(10)
-        text: Model.formatOctal(panel.editBits) + "   "
+        text: panel.modeDigits + "   "
           + Model.formatMode(((panel.info ? Number(panel.info.mode) : 0) & ~511) | panel.editBits)
         color: panel.modeDirty ? Color.accent : panel.fg
         font.family: Style.font.family
@@ -775,6 +1019,19 @@ Column {
     }
 
     Text {
+      objectName: "templateNote"
+      textFormat: Text.PlainText
+      width: parent.width
+      visible: panel.inheritNotice !== ""
+      text: panel.inheritNotice
+      color: panel.dim
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.Wrap
+    }
+
+    Text {
+      objectName: "permNote"
       textFormat: Text.PlainText
       width: parent.width
       visible: !panel.canChmod
@@ -794,6 +1051,30 @@ Column {
       description: "Also change everything inside this folder"
       checked: panel.recursive
       onClicked: panel.recursive = !panel.recursive
+    }
+
+    Text {
+      objectName: "pathGuardNote"
+      textFormat: Text.PlainText
+      width: parent.width
+      visible: panel.pathGuarded
+      text: "a folder in this path can be changed by others"
+      color: Color.urgent
+      font.family: Style.font.family
+      font.pixelSize: Style.font.bodySmall
+      wrapMode: Text.Wrap
+    }
+
+    Text {
+      objectName: "pathGuardFolder"
+      textFormat: Text.PlainText
+      width: parent.width
+      visible: panel.pathGuarded
+      text: panel.guardFolder
+      color: Color.urgent
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
+      elide: Text.ElideMiddle
     }
 
     Text {

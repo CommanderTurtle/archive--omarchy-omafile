@@ -515,6 +515,15 @@ def open_checked(dir_fd, name, lst, flags):
         raise
 
 
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "the write made no progress")
+        view = view[written:]
+
+
 def copy_file_data(src_fd, dst_fd, progress_cb, cancel_event):
     copied = 0
     use_cfr = hasattr(os, "copy_file_range")
@@ -534,7 +543,7 @@ def copy_file_data(src_fd, dst_fd, progress_cb, cancel_event):
             buf = os.read(src_fd, 1024 * 1024)
             if not buf:
                 break
-            os.write(dst_fd, buf)
+            write_all(dst_fd, buf)
             copied += len(buf)
         progress_cb(copied)
     return copied
@@ -654,12 +663,12 @@ def open_dir_safely(path_bytes, create=False, check=None):
     if not path_bytes.startswith(b"/"):
         raise OSError(errno.EINVAL, "path must be absolute", to_str(path_bytes))
     fd = os.open(b"/", PATH_OPEN_FLAGS)
-    if check is not None:
-        check(os.fstat(fd))
     pending = [c for c in path_bytes.split(b"/") if c]
     hops = 0
     mounts = None
     try:
+        if check is not None:
+            check(os.fstat(fd))
         while pending:
             comp = pending.pop(0)
             if comp == b".":
@@ -721,13 +730,6 @@ def open_parent_safely(path_bytes, check=None):
     return open_dir_safely(os.path.dirname(path_bytes) or b"/", check=check), name
 
 
-def ownership_at(dir_fd, name):
-    st = lstat_at(dir_fd, name)
-    if st is None:
-        raise OSError(errno.ENOENT, os.strerror(errno.ENOENT), to_str(name))
-    return int(st.st_uid), int(st.st_gid)
-
-
 def folder_we_control(st):
     return st.st_uid in (0, os.geteuid()) and not (st.st_mode & UNSAFE_WRITE_BITS and not st.st_mode & stat.S_ISVTX)
 
@@ -760,7 +762,7 @@ def open_parent(path_bytes):
     return fd
 
 
-def resolve_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, conflict_mode, job_state, directory=False, folders=False):
+def resolve_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, conflict_mode, job_state, directory=False, folders=False, file_over_folder=False):
     if not folders and conflict_mode == "ask" and job_state.get("hasFolders") and "mergeDirs" not in job_state:
         choice = resolve_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, conflict_mode, job_state, folders=True)
         if choice not in ("overwrite", "merge"):
@@ -768,8 +770,9 @@ def resolve_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, con
         job_state["mergeDirs"] = choice == "merge"
     if not folders and directory and job_state.get("mergeDirs"):
         return "merge"
-    if not folders and job_state.get("applyAll"):
-        return job_state["applyAll"]
+    apply_all = job_state.get("applyAll")
+    if not folders and apply_all and not (file_over_folder and apply_all == "overwrite"):
+        return apply_all
     if conflict_mode != "ask":
         return conflict_mode
     try:
@@ -824,7 +827,7 @@ def op_copy_move(req, cancel_event, is_move):
         return
     dest_bytes = to_bytes(dest)
     try:
-        dest_lst = os.lstat(dest_bytes)
+        dest_lst = os.stat(dest_bytes)
         if not stat.S_ISDIR(dest_lst.st_mode):
             send_error(req_id, "EINVAL", "dest is not a directory", dest)
             return
@@ -906,7 +909,8 @@ def op_copy_move(req, cancel_event, is_move):
         if (existing.st_dev, existing.st_ino) == (src_lst.st_dev, src_lst.st_ino):
             action = same_action
         else:
-            action = resolve_conflict(req_id, cancel_event, to_str(src_path), to_str(dst_path), dst_path, conflict_mode, job_state, both_dirs)
+            action = resolve_conflict(req_id, cancel_event, to_str(src_path), to_str(dst_path), dst_path, conflict_mode, job_state,
+                                      directory=both_dirs, file_over_folder=stat.S_ISDIR(existing.st_mode) and not both_dirs)
         if action == "merge" and both_dirs:
             return dst_name, False, True
         if action == "cancel":
@@ -1351,7 +1355,7 @@ def trash_one(src):
                 deletion_date = time.strftime("%Y-%m-%dT%H:%M:%S")
                 content = "[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (percent_encode(path_for_info), deletion_date)
                 try:
-                    os.write(fd, content.encode("utf-8"))
+                    write_all(fd, content.encode("utf-8"))
                 finally:
                     os.close(fd)
                 try:
@@ -1850,6 +1854,8 @@ def lookup_group(name):
         raise OSError(errno.EINVAL, "unknown group " + name)
 
 PKEXEC_TIMEOUT = 120
+HELD_ITEM = "/proc/self/fd/0"
+HELD_FOLDER = HELD_ITEM + "/."
 
 
 class AuthFailure(Exception):
@@ -1866,15 +1872,20 @@ def chown_spec(uid, gid):
     return ":%d" % gid
 
 
-def privileged_chown(path, uid, gid, recursive, from_uid, from_gid):
+def privileged_chown(item_fd, path, uid, gid, recursive):
     chown = trusted_program("chown")
-    argv = ["-h", "-c", "--from=" + chown_spec(from_uid, from_gid)] + (["-R"] if recursive else [])
-    argv += [chown_spec(uid, gid), "--", path]
-    proc = run_trusted("pkexec", [chown] + argv, timeout=PKEXEC_TIMEOUT)
+    st = os.fstat(item_fd)
+    argv = ["-c", "--from=" + chown_spec(st.st_uid, st.st_gid), chown_spec(uid, gid), "--"]
+    if stat.S_ISDIR(st.st_mode):
+        argv = ["-h"] + (["-R"] if recursive else []) + argv + [HELD_FOLDER]
+    else:
+        argv.append(HELD_ITEM)
+    proc = run_trusted("pkexec", [chown] + argv, timeout=PKEXEC_TIMEOUT, stdin_fd=item_fd)
     if proc.returncode == 126:
         raise AuthFailure("Authentication failed or was cancelled")
     if proc.returncode != 0:
-        raise OSError(errno.EPERM, udisks_message(proc.stderr, "the ownership could not be changed"))
+        message = udisks_message(proc.stderr, "the ownership could not be changed")
+        raise OSError(errno.EPERM, message.replace(HELD_FOLDER, path).replace(HELD_ITEM, path))
     return len([line for line in (proc.stdout or "").splitlines() if line.strip()])
 
 
@@ -1895,11 +1906,11 @@ def op_chown(req):
                     raise OSError(errno.EPERM, "a folder in this path can be changed by others", path)
             parent_fd, name = open_parent_safely(to_bytes(path), check=own_folders)
             try:
-                from_uid, from_gid = ownership_at(parent_fd, name)
+                item_fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
             finally:
                 os.close(parent_fd)
             try:
-                changed = privileged_chown(path, uid, gid, bool(req.get("recursive")), from_uid, from_gid)
+                changed = privileged_chown(item_fd, path, uid, gid, bool(req.get("recursive")))
             except FileNotFoundError as e:
                 send_error(req_id, "EUNSUPPORTED", "%s is not installed" % (e.filename or "pkexec"), path)
             except AuthFailure as e:
@@ -1908,6 +1919,8 @@ def op_chown(req):
                 send_error(req_id, "ETIMEDOUT", "the authentication prompt timed out", path)
             else:
                 send_done(req_id, path=path, changed=changed)
+            finally:
+                os.close(item_fd)
             return
         changed = [0]
 
@@ -3104,7 +3117,7 @@ def kill_process_group(proc):
         pass
 
 
-def run_trusted(name, args, stdin_text=None, timeout=30, limit=MAX_CAPTURE_BYTES, extra_env=None, raw=False):
+def run_trusted(name, args, stdin_text=None, timeout=30, limit=MAX_CAPTURE_BYTES, extra_env=None, raw=False, stdin_fd=None):
     program = trusted_program(name)
     argv = [program] + list(args)
     env = trusted_env()
@@ -3112,7 +3125,7 @@ def run_trusted(name, args, stdin_text=None, timeout=30, limit=MAX_CAPTURE_BYTES
         env.update(extra_env)
     proc = subprocess.Popen(
         argv,
-        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL if stdin_fd is None else stdin_fd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
@@ -4152,7 +4165,20 @@ def bar_state(config):
     }
 
 
+SHELL_CONFIG_LOCK = threading.Lock()
+
+
 def op_baricon(req):
+    with SHELL_CONFIG_LOCK:
+        update_bar_icon(req)
+
+
+def op_barsettings(req):
+    with SHELL_CONFIG_LOCK:
+        update_bar_settings(req)
+
+
+def update_bar_icon(req):
     req_id = req["id"]
     action = str(req.get("action") or "status")
     try:
@@ -4208,7 +4234,7 @@ def op_baricon(req):
     send_done(req_id)
 
 
-def op_barsettings(req):
+def update_bar_settings(req):
     req_id = req["id"]
     settings = req.get("settings")
     if not isinstance(settings, dict):
@@ -4711,8 +4737,8 @@ def op_lnkrclipboard(req):
          send_error(req_id, "EINVAL", "text required")
          return
      try:
-         subprocess.run(["wl-copy"], input=text.encode(),
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+         subprocess.run([trusted_program("wl-copy")], input=text.encode(), env=trusted_env(),
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
      except Exception as e:
          send_error(req_id, "EINTERNAL", str(e))
          return
@@ -4720,18 +4746,10 @@ def op_lnkrclipboard(req):
 
 
 def op_lnkrkill(req):
-     req_id = req["id"]
-     try:
-         subprocess.run(["pkill", "-f", "encode-worker.js"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-         import glob
-         for f in glob.glob(os.path.expanduser("~/Documents/Dev/linkoder/.encode-worker-*")):
-             try: os.unlink(f)
-             except OSError: pass
-     except Exception as e:
-         send_error(req_id, "EINTERNAL", str(e))
-         return
-     send_done(req_id)
+    # Older panels send this after opening a link. Linkoder owns the shared pool.
+    send_done(req["id"])
+
+
 CANCELLABLE_OPS = {
     "list": op_list,
     "search": op_search,
@@ -4793,7 +4811,7 @@ SIMPLE_OPS = {
     "lnkrresolve": op_lnkrresolve,
     "lnkreencode": op_lnkreencode,
     "lnkrclipboard": op_lnkrclipboard,
-     "lnkrkill": op_lnkrkill,
+    "lnkrkill": op_lnkrkill,
 }
 
 def dispatch(req):

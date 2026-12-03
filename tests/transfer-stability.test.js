@@ -37,6 +37,63 @@ function service() {
   });
 }
 
+test('closing one window frees only its slot before asking the shell to hide', () => {
+  const c = functions('Window.qml', ['closeWindow'], {
+    windowSlots: [1, 2], slotPayloads: { 1: 'a', 2: 'b' }, browsers: { 1: {}, 2: {} },
+    closingFromHost: false, hides: 0
+  });
+  c.host = c;
+  c.setSlots = next => { c.windowSlots = next; };
+  c.updateUiVisible = () => {};
+  c.requestClose = () => { assert.equal(c.windowSlots.length, 0); c.hides++; };
+  c.closeWindow(1);
+  c.closeWindow(1);
+  assert.deepEqual(Object.keys(c.browsers), ['2']);
+  assert.deepEqual(Object.keys(c.slotPayloads), ['2']);
+  assert.equal(c.hides, 0);
+  c.closeWindow(2);
+  assert.equal(c.hides, 1);
+});
+
+test('finishing requests removes only their entries, even with a large backlog', () => {
+  const c = service();
+  const table = c._pending;
+  for (let i = 1; i <= 4000; i++) table[i] = {};
+  for (let i = 1; i < 4000; i++) c.releasePending(i);
+  assert.equal(c._pending, table);
+  assert.deepEqual(Object.keys(table), ['4000']);
+});
+
+test('thumbnail and count hints are bounded and can be recomputed after eviction', () => {
+  const c = functions('Service.qml', ['rememberLookup'], {});
+  const cache = new Map();
+  for (let i = 0; i < 10000; i++) c.rememberLookup(cache, 'path-' + i, i);
+  assert.equal(cache.size, 4096);
+  assert.equal(cache.has('path-0'), false);
+  c.rememberLookup(cache, 'path-0', 0);
+  assert.equal(cache.get('path-0'), 0);
+  assert.equal(cache.get('path-9999'), 9999);
+});
+
+test('moving through previews preserves framing and discards superseded text reads', () => {
+  const reads = [], cancelled = [];
+  const c = functions('components/Browser.qml', ['showPreview', 'cancelPreviewRead', 'closePreview'], {
+    previewReadId: 0, previewToken: 0, previewZoom: 3.25, previewPanX: -47, previewPanY: 18,
+    service: { peekFile: (p, n, done) => reads.push(done), cancel: id => cancelled.push(id) },
+    keyCatcher: { forceActiveFocus() {} }
+  });
+  const file = name => ({ kind: 'f', name, path: '/' + name, ext: 'txt', isDir: false });
+  c.showPreview(file('first.txt'));
+  c.showPreview(file('second.txt'));
+  reads[0]({ text: 'stale' });
+  assert.equal(c.previewText, '');
+  c.closePreview();
+  reads[1]({ text: 'too late' });
+  assert.deepEqual(cancelled, [1, 2]);
+  assert.equal(c.previewText, '');
+  assert.deepEqual([c.previewZoom, c.previewPanX, c.previewPanY], [3.25, -47, 18]);
+});
+
 test('progress bursts retain only the newest absolute snapshot per live request', () => {
   const c = service();
   const updates = [];

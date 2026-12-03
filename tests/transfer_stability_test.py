@@ -3,6 +3,7 @@ import ast
 from pathlib import Path
 import struct
 import subprocess
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -22,6 +23,44 @@ def helper_functions(*names):
     namespace = {"struct": struct}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), namespace)
     return namespace
+
+
+class CopyFallbackTests(unittest.TestCase):
+    def test_replace_all_for_files_does_not_remove_a_directory_without_asking(self):
+        ns = helper_functions("resolve_conflict")
+        messages = []
+        def choose_skip(message):
+            messages.append(message)
+            pending = ns["PENDING_CONFLICTS"][message["id"]]
+            pending["action"] = "skip"
+            pending["event"].set()
+        ns.update(threading=threading, CONFLICT_LOCK=threading.Lock(), PENDING_CONFLICTS={},
+                  CONFLICT_SEQ=[0], emit=choose_skip, os=SimpleNamespace(lstat=lambda _: SimpleNamespace(st_mtime=0)),
+                  classify=lambda *_: ("d", 0, None))
+        args = (1, threading.Event(), "/source", "/dest", b"/dest", "ask", {"applyAll": "overwrite"})
+        self.assertEqual(ns["resolve_conflict"](*args), "overwrite")
+        self.assertEqual(ns["resolve_conflict"](*args, file_over_folder=True), "skip")
+        self.assertEqual([m["destKind"] for m in messages], ["d"])
+
+    def test_short_writes_complete_before_counting_bytes(self):
+        output = bytearray()
+        def write(fd, data):
+            part = data[:3]
+            output.extend(part)
+            return len(part)
+        ns = helper_functions("copy_file_data", "write_all")
+        ns["os"] = SimpleNamespace(read=Mock(side_effect=[b"abcdefgh", b""]), write=write)
+        progress = []
+        copied = ns["copy_file_data"](1, 2, progress.append, SimpleNamespace(is_set=lambda: False))
+        self.assertEqual((copied, progress, output), (8, [8], b"abcdefgh"))
+
+    def test_zero_write_fails_instead_of_spinning(self):
+        import errno
+        ns = helper_functions("write_all")
+        ns.update(os=SimpleNamespace(write=lambda fd, data: 0), errno=errno)
+        with self.assertRaises(OSError) as caught:
+            ns["write_all"](2, b"x")
+        self.assertEqual(caught.exception.errno, errno.EIO)
 
 
 class WatcherTests(unittest.TestCase):

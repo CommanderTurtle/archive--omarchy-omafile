@@ -97,9 +97,11 @@ QtObject {
   function identity(cb) { record("identity", []); if (cb) cb(identityInfo) }
   function openerFor(path, cb) { record("openerFor", [path]); if (cb) cb({ mime: "text/yaml", handler: "" }) }
   function setOpener(mime, handler, onDone, onError) { record("setOpener", [mime, handler]); if (onDone) onDone({}) }
+  property var modeResult: ({})
   function changeMode(path, setBits, clearBits, recursive, onDone, onError) {
     record("changeMode", [path, setBits, clearBits, recursive])
-    if (onDone) onDone({})
+    if (modeResult.code && onError) onError(modeResult)
+    else if (onDone) onDone({})
   }
   property var ownerResult: ({})
   function changeOwner(path, owner, group, recursive, privileged, onDone, onError) {

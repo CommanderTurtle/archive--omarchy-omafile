@@ -503,6 +503,8 @@ paths and `..` are refused. Errors: `EINVAL` when `path` is not a file, `EUNSUPP
 without bsdtar, `ECANCELED`, and `EFAIL` with the tool's message. The temporary folder is
 removed on failure.
 
+With 7-Zip enabled, the extraction dialog uses `{"op":"sevenzip","action":"extract","path":"/abs/archive","dest":"/abs/folder","threads":0}`. Zero selects automatic threading; 1-256 requests a count. An optional `password` goes to 7-Zip on stdin. Omit `members` to unpack the archive, including both layers of compressed TARs. Pass member paths for a selection or set `extractHere` for the file manager's grouped, uniquely named output.
+
 ### compress
 
 ```

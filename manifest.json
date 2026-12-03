@@ -50,6 +50,8 @@
       "windowMode": "window",
       "trashConfirm": true,
       "lnkrVariant": "v3",
+      "lnkrLinkBase": "a.shel.sh",
+      "lnkrMakeBase": "app.shel.sh/make",
       "sevenZipEnabled": false
     },
     "schema": [

@@ -51,7 +51,6 @@ Item {
   property var menuEntry: null
   property string menuKind: ""
   property string statusText: ""
-  property string lnkrBinary: ""
   readonly property bool sevenEnabled: !!service && boolSetting("sevenZipEnabled", false)
   property var sevenFormats: ({})
   property var sevenExtensions: []
@@ -1599,37 +1598,11 @@ Item {
     return (v === "v1" || v === "v2" || v === "v3" || v === "v4") ? v : "v3"
   }
   function lnkrEncode(path, mode, onDone, onError) {
-    function go() {
-      service.request({ op: "lnkreencode", binary: lnkrBinary, path: path, mode: mode, variant: lnkrVariant() }, {
-        onDone: function (m) {
-          var url = String(m.url || "")
-          if (url === "") { if (onError) onError("no link returned"); return }
-          if (onDone) onDone(url)
-        },
-        onError: function (e) {
-          if (onError) onError(String((e && e.message) || "encode failed"))
-        }
-      })
-    }
-    if (lnkrBinary === "") {
-      service.request({ op: "lnkrresolve" }, {
-        onDone: function (m) {
-          lnkrBinary = String(m.path || "")
-          if (lnkrBinary === "") {
-            statusText = "Ln.kr: the linkodec binary was not found"
-            if (onError) onError("binary not found")
-            return
-          }
-          go()
-        },
-        onError: function () {
-          statusText = "Ln.kr: the binary resolve failed"
-          if (onError) onError("resolve failed")
-        }
-      })
-    } else {
-      go()
-    }
+    service.request({ op: "lnkreencode", path: path, mode: mode, variant: lnkrVariant(),
+      linkBase: textSetting("lnkrLinkBase", "a.shel.sh"), makeBase: textSetting("lnkrMakeBase", "app.shel.sh/make") }, {
+      onDone: m => m.url ? onDone(String(m.url)) : onError("No link returned"),
+      onError: e => onError(String(e.message || "Encode failed"))
+    })
   }
   function lnkrOpen(url, mode) {
     if (url.length > 120000) {
@@ -4242,6 +4215,7 @@ Item {
                   Dropdown {
                     width: parent.width
                     label: "Ln.kr version"
+                    visible: root.boolSetting("lnkrEnabled", false)
                     value: root.textSetting("lnkrVariant", "v3")
                     options: [
                       { label: "v1", value: "v1" },
@@ -4252,14 +4226,26 @@ Item {
                     onChanged: function (v) { root.applySettingNow("lnkrVariant", v) }
                   }
 
-                  Text {
-                    textFormat: Text.PlainText
-                    width: parent.width
-                    visible: root.boolSetting("lnkrEnabled", false) && root.lnkrBinary === ""
-                    text: "Binary not yet resolved"
-                    color: Util.alpha(Color.popups.text, 0.5)
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption
+                  Repeater {
+                    model: root.boolSetting("lnkrEnabled", false) ? [
+                      { key: "lnkrLinkBase", label: "Link URL", base: "a.shel.sh" },
+                      { key: "lnkrMakeBase", label: "Make URL", base: "app.shel.sh/make" }
+                    ] : []
+                    Column {
+                      required property var modelData
+                      width: settingsColumn.width
+                      PanelSectionHeader { width: parent.width; text: modelData.label }
+                      EditField {
+                        width: parent.width
+                        clipboardSource: root.service
+                        text: root.textSetting(modelData.key, modelData.base)
+                        placeholderText: modelData.base
+                        onEditingFinished: {
+                          const value = text.trim().replace(/\/+$/, "") || modelData.base
+                          if (value !== root.textSetting(modelData.key, modelData.base)) root.applySettingNow(modelData.key, value)
+                        }
+                      }
+                    }
                   }
                 }
                 Column {
@@ -4722,12 +4708,6 @@ Item {
     } else if (key === "thumbnails") {
       paneA.thumbnails = value
       if (split) paneB.thumbnails = value
-    } else if (key === "lnkrEnabled" && value === true) {
-      lnkrBinary = ""
-      service.request({ op: "lnkrresolve" }, {
-        onDone: function (m) { lnkrBinary = String(m.path || "") },
-        onError: function () { lnkrBinary = "" }
-      })
     }
     rememberSession()
   }

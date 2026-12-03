@@ -4284,6 +4284,22 @@ Item {
                       }
                     }
                   }
+                  Text {
+                    width: parent.width
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: Color.popups.text
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    text: "Chromium Browsers can understand 1mil characters in the URL. These are made for sharing small (< ~1mb) files, and/or pretty-viewing markdown."
+                      + "\nLnKr is a static link previewer, along with MkIt. "
+                      + "\nThey are repo-agnostic forks of p2r3's ha.mr (link compressor) and convert.to.it (file converter). Both are static github pages sites. Your own fork's LnKr can be made aware of MkIt's baseURL if choosing to self-host."
+                      + "\nThey can be put on any subdomain or site of your own."
+                      + "\nYou can host them yourself (enable github pages, use CommanderTurtle/ln.kr & CommanderTurtle/mk.it and turn pages on). "
+                      + "\nOr, use the fork's native static pages (a.shel.sh and app.shel.sh/make)"
+                      + "\nThey're static html pages with no backend, entirely reliant on js and utilizing no network-activity."
+                      + "\nLast checked good sha-hashes at 0a814e8 + 28842c9"
+                  }
                 }
                 Column {
                   width: settingsColumn.width

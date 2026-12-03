@@ -1089,7 +1089,6 @@ Item {
 
   function extractArchives(entries) {
     if (!service || entries.length === 0 || !pickAllows("extract")) return
-    if (sevenEnabled) { archivePanel.start("extract", entries, true); return }
     var p = activePane()
     var pending = entries.length
     var failed = 0

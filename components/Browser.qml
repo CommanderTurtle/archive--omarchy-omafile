@@ -689,7 +689,10 @@ Item {
     unlockFailed = false
   }
   function closeDialog() {
-    if (dialogMode === "properties") stopUsageScan()
+    if (dialogMode === "properties") {
+      stopUsageScan()
+      releasePropsPin()
+    }
     if (dialogMode === "unlock") forgetUnlock()
     dialogMode = ""
     dialogPayload = null
@@ -1830,9 +1833,22 @@ Item {
     })
   }
   function refreshPropsInfo(path) {
+    var target = root.dialogPayload
     service.statPaths([path], function (items) {
-      if (items && items.length > 0 && root.dialogMode === "properties") root.propsInfo = items[0]
-    })
+      var item = items && items.length > 0 ? items[0] : null
+      if (!item) return
+      if (root.dialogMode !== "properties" || root.dialogPayload !== target) {
+        if (item.pin) service.unpin(item.pin)
+        return
+      }
+      root.releasePropsPin()
+      root.propsInfo = item
+    }, true)
+  }
+  function releasePropsPin() {
+    if (!propsInfo || !propsInfo.pin) return
+    if (service) service.unpin(propsInfo.pin)
+    propsInfo.pin = ""
   }
   function stopUsageScan() {
     if (propsDuId && service) service.cancel(propsDuId)
@@ -1841,6 +1857,7 @@ Item {
   function showProperties(entry) {
     if (!entry || !pickAllows("properties")) return
     stopUsageScan()
+    releasePropsPin()
     propsInfo = null
     propsBytes = 0
     propsFiles = 0

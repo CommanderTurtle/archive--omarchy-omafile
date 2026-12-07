@@ -668,6 +668,27 @@ def trusted_link_target(dir_fd, name, mounts, message, shown):
         os.close(fd)
 
 
+def resolve_trusted_leaf(path_bytes):
+    mounts = None
+    current = os.path.normpath(path_bytes)
+    for _ in range(MAX_LINK_HOPS):
+        pfd, leaf = open_parent_safely(current)
+        try:
+            lst = lstat_at(pfd, leaf)
+            base = real_dir(pfd)
+            if lst is None or not stat.S_ISLNK(lst.st_mode):
+                return os.path.join(base, leaf)
+            if mounts is None:
+                mounts = mount_entries()
+            target = trusted_link_target(pfd, leaf, mounts, "this is a link Omafile will not follow", current)
+            if target is None:
+                return os.path.join(base, leaf)
+        finally:
+            os.close(pfd)
+        current = os.path.normpath(target if target.startswith(b"/") else os.path.join(base, target))
+    raise OSError(errno.ELOOP, "too many links", to_str(path_bytes))
+
+
 def open_dir_safely(path_bytes, create=False, check=None):
     if not path_bytes.startswith(b"/"):
         raise OSError(errno.EINVAL, "path must be absolute", to_str(path_bytes))

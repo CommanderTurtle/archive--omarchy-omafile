@@ -1252,7 +1252,7 @@ Item {
       items.push({ key: "openwith", label: "Open with", glyph: Icons.actionGlyph("open") })
       items.push({ key: "editor", label: "Open in editor", glyph: Icons.actionGlyph("editor") })
       if (linkoder.canLink(entry))
-        items.push({ key: "linkoder", kind: "linkoder", label: "Linkoder" })
+        items.push({ key: "linkoder", kind: "linkoder", label: "", glyph: "" })
       if (!picking && sevenEnabled && sevenExtensions.length) {
         const targets = compressTargets(entry)
         if (targets.length) {

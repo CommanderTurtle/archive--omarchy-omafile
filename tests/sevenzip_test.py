@@ -68,6 +68,13 @@ class ArchiveWorkflow(unittest.TestCase):
             self.call("add", sources=[path])
         self.assertEqual(before, self.archive.read_bytes())
 
+    def test_cannot_add_parent_of_archive(self):
+        self.call("create", format="zip", sources=[self.file("file.txt", "keep")])
+        before = self.archive.read_bytes()
+        with self.assertRaisesRegex(z.ArchiveError, "in itself"):
+            self.call("add", sources=[str(self.base)])
+        self.assertEqual(before, self.archive.read_bytes())
+
     def test_single_stream(self):
         self.archive = self.base / "sample.gz"
         self.call("create", format="gzip", sources=[self.file("single.txt", "one")])

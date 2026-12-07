@@ -7,8 +7,12 @@ import subprocess
 import tempfile
 import threading
 import zlib
+from contextlib import contextmanager
 from tarfile import TarInfo, HeaderError
 from pathlib import Path
+
+
+PASSWORD_PROMPTS = ("Enter password:", "Enter password (will not be echoed):")
 
 
 class ArchiveError(ValueError):
@@ -35,6 +39,33 @@ def stamp(path):
 def checked(event):
     if event.is_set():
         raise ArchiveError("Cancelled")
+
+
+@contextmanager
+def checked_handle(name, parent_fd, expected, flags):
+    fd = os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0), dir_fd=parent_fd)
+    try:
+        opened = os.fstat(fd)
+        if not os.path.samestat(opened, expected) or stat.S_IFMT(opened.st_mode) != stat.S_IFMT(expected.st_mode):
+            raise ArchiveError("Source changed while preparing archive")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def copy_snapshot(name, parent_fd, expected, target, event):
+    with checked_handle(name, parent_fd, expected, os.O_RDONLY) as fd, target.open("xb") as output:
+        while True:
+            checked(event)
+            block = os.read(fd, 1 << 20)
+            if not block:
+                break
+            output.write(block)
+        if output.tell() != expected.st_size or os.fstat(fd).st_mtime_ns != expected.st_mtime_ns:
+            raise ArchiveError("Source changed while preparing archive")
+    target.chmod(stat.S_IMODE(expected.st_mode) & 0o777)
+    os.utime(target, ns=(expected.st_atime_ns, expected.st_mtime_ns))
 
 
 def run(exe, args, event, cwd=None, consume=None, limit=32 << 20, header_only=False, password="", recover=None, diagnostic=None, stdin=None, stdout=None):
@@ -70,7 +101,7 @@ def run(exe, args, event, cwd=None, consume=None, limit=32 << 20, header_only=Fa
                             proc.kill()
                             return
                         buf.extend(chunk)
-                        if stdout and header_only and (re.search(rb"\r?\n----------\r?\n", buf) or b"Enter password (will not be echoed):" in buf):
+                        if stdout and header_only and (re.search(rb"\r?\n----------\r?\n", buf) or any(p.encode() in buf for p in PASSWORD_PROMPTS)):
                             identified.set()
                             proc.kill()
                             return
@@ -184,7 +215,7 @@ def listing(exe, path, event, password="", large=False, warn=None):
                         rows.damaged = True
                 elif diagnostic and line and " = " not in line:
                     notices[line] = True
-                elif line.startswith(("Type = ", "Volumes = ", "Multi-Volume = ")) or "Enter password (will not be echoed):" in line:
+                elif line.startswith(("Type = ", "Volumes = ", "Multi-Volume = ")) or any(p in line for p in PASSWORD_PROMPTS):
                     header.append(line)
                     diagnostic = False
                 else:
@@ -287,7 +318,7 @@ def listing(exe, path, event, password="", large=False, warn=None):
     if stamp(path) != before:
         raise ArchiveError("Archive changed while reading; reopen it")
     multipart = bool(re.search(r"^(?:Volumes = (?!1$)\d+|Multi-Volume = \+)$", header, re.M))
-    protected = "Enter password (will not be echoed):" in header or any(r.get("encrypted") for r in rows.values())
+    protected = any(p in header for p in PASSWORD_PROMPTS) or any(r.get("encrypted") for r in rows.values())
     return kind[1].lower(), rows, before, multipart, protected
 
 
@@ -530,7 +561,9 @@ def edit(exe, path, version, kind, event, update):
     with tempfile.TemporaryDirectory(prefix=".omafile-7z-", dir=path.parent) as d:
         working = Path(d) / ("edit." + kind)
         if version is not None:
-            shutil.copy2(path, working)
+            if stamp(path) != version:
+                raise ArchiveError("Archive changed; original left untouched")
+            copy_snapshot(path, None, path.lstat(), working, event)
         update(working)
         checked(event)
         if version is None:
@@ -712,10 +745,11 @@ def process_at(exe, req, event, conflict, deliver, warn, original, layer=None):
     removed, skipped = set(), 0
     with tempfile.TemporaryDirectory(prefix=".omafile-input-", dir=path.parent) as tmp:
         stage = Path(tmp)
-        def place(src, name):
+        def place(src, name, parent_fd=None):
             nonlocal skipped
             checked(event)
-            s = src.lstat()
+            source = src if parent_fd is None else src.name
+            s = os.stat(source, dir_fd=parent_fd, follow_symlinks=False)
             folder = stat.S_ISDIR(s.st_mode)
             if not folder and not stat.S_ISREG(s.st_mode):
                 raise ArchiveError("Cannot add a link or special file: " + str(src))
@@ -728,10 +762,13 @@ def process_at(exe, req, event, conflict, deliver, warn, original, layer=None):
                 if choice == "rename":
                     name = unique(name, exists.__contains__)
                 elif choice == "overwrite":
-                    removed.update(p for p in rows if p == name or p.startswith(name + "/"))
-                    for p in list(exists):
-                        if p == name or p.startswith(name + "/"):
-                            del exists[p]
+                    replaced = [name]
+                    if exists[name]:
+                        replaced.extend(p for p in exists if p.startswith(name + "/"))
+                    for p in replaced:
+                        if p in rows:
+                            removed.add(p)
+                        del exists[p]
                     old = stage / name
                     if old.is_dir():
                         shutil.rmtree(old)
@@ -743,16 +780,26 @@ def process_at(exe, req, event, conflict, deliver, warn, original, layer=None):
             target = stage / name
             if folder:
                 target.mkdir(parents=True, exist_ok=True)
-                for child in sorted(src.iterdir()):
-                    place(child, name + "/" + child.name)
+                if os.listdir in os.supports_fd:
+                    with checked_handle(source, parent_fd, s, os.O_RDONLY | os.O_DIRECTORY) as fd:
+                        for child in sorted(os.listdir(fd)):
+                            place(src / child, name + "/" + child, fd)
+                else:
+                    for child in sorted(src.iterdir()):
+                        place(child, name + "/" + child.name)
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 try:
-                    os.link(src, target)
+                    os.link(source, target, src_dir_fd=parent_fd, follow_symlinks=False)
                 except OSError:
-                    shutil.copy2(src, target)
+                    copy_snapshot(source, parent_fd, s, target, event)
+                else:
+                    if not os.path.samestat(s, target.lstat()) or not stat.S_ISREG(target.lstat().st_mode):
+                        raise ArchiveError("Source changed while preparing archive")
         for src in sources:
-            if src.resolve() == path.resolve() or stage.resolve().is_relative_to(src.resolve()):
+            source_root = src.resolve()
+            if (src == path or (not create and path.resolve().is_relative_to(source_root))
+                    or stage.resolve().is_relative_to(source_root)):
                 raise ArchiveError("Cannot include the archive or staging directory in itself")
             place(src, (prefix + "/" if prefix else "") + src.name)
         if not any(stage.iterdir()):
@@ -763,7 +810,9 @@ def process_at(exe, req, event, conflict, deliver, warn, original, layer=None):
                 compress_tar(exe, stage, w, member(inner), codec, req, event)
                 return
             remove_members(exe, w, [n for n in removed if not rows[n].get("implicit") and not any(p in removed and not rows[p].get("implicit") for p in parents(n))], event, rows)
-            run(exe, ["a", "-w" + str(w.parent), *opts(kind, req), "-spd", "-ssc", "--", str(w), "."], event, cwd=stage, password=req.get("password",""))
+            options = opts(kind, req) if create else ["-t" + kind]
+            run(exe, ["a", "-w" + str(w.parent), *options, "-spd", "-ssc", "--", str(w), "."], event, cwd=stage,
+                password=req.get("password","") if create else "")
             if not create:
                 updated = listing(exe, w, event)[1]
                 if set(updated) != set(exists):

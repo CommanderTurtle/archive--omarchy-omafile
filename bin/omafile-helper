@@ -3929,6 +3929,34 @@ def op_cliptext(req):
     send_done(req_id, text=data.decode("utf-8", "replace"))
 
 
+def op_linkoder(req, event):
+    import linkoding
+    path = req.get("path")
+    if not isinstance(path, str) or not os.path.isabs(path):
+        send_error(req["id"], "EINVAL", "Select a regular file")
+        return
+    def copy(text):
+        subprocess.run([trusted_program("wl-copy"), "--type", "text/plain;charset=utf-8"],
+                       input=text.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       env=trusted_env(), timeout=5, check=True)
+    try:
+        parent, leaf = open_parent_safely(resolve_trusted_leaf(to_bytes(path)))
+        try:
+            fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Select a regular file")
+            code, url = linkoding.encode(req, trusted_env(), linkoding.trusted_runtime(), fd, event)
+        finally:
+            os.close(fd)
+        linkoding.check_cancelled(event)
+        send_done(req["id"], **linkoding.deliver(code, url, req.get("fragment") is True, copy))
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as e:
+        send_error(req["id"], "ECANCELED" if event.is_set() else "ELNKR", str(e), path)
+
+
 def op_clipclear(req):
     try:
         subprocess.run([trusted_program("wl-copy"), "--clear"], stdout=subprocess.DEVNULL,
@@ -4849,37 +4877,16 @@ def op_transcode(req):
     _DETACHED.append(proc)
     send_done(req_id, launched=len(paths))
 
-def op_lnkreencode(req):
-    import linkoding
-    env = trusted_env()
-    env["PATH"] = os.environ.get("PATH", "/usr/bin:/bin")
-    try:
-        send_done(req["id"], **linkoding.encode(req, env))
-    except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as e:
-        send_error(req["id"], "ELNKR", str(e), req.get("path"))
-
-
-def op_lnkrclipboard(req):
-     req_id = req["id"]
-     text = req.get("text")
-     if not isinstance(text, str) or text == "":
-         send_error(req_id, "EINVAL", "text required")
-         return
-     try:
-         subprocess.run([trusted_program("wl-copy")], input=text.encode(), env=trusted_env(),
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
-     except Exception as e:
-         send_error(req_id, "EINTERNAL", str(e))
-         return
-     send_done(req_id)
-
-
-def op_lnkrkill(req):
-    # Older panels send this after opening a link. Linkoder owns the shared pool.
-    send_done(req["id"])
-
-
 _archive_locks = [threading.Lock() for _ in range(32)]
+
+
+def sevenzip_program():
+    path = os.path.realpath("/usr/bin/7z")
+    st = os.lstat(path)
+    if (not stat.S_ISREG(st.st_mode) or not trusted_node(st) or not os.access(path, os.X_OK)
+            or not trusted_directory_chain(os.path.dirname(path))):
+        raise OSError("No trusted 7-Zip executable found")
+    return path
 
 
 def op_sevenzip(req, event):
@@ -4898,11 +4905,10 @@ def op_sevenzip(req, event):
         sevenzip.process(None, req, event, None, None)
         send_done(req_id)
         return
-    binary = "/usr/bin/7z"
     if req.get("action") == "probe":
         package = subprocess.run([trusted_program("pacman"), "-Q", "7zip"], env=trusted_env(),
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        if package.returncode or not os.access(binary, os.X_OK):
+        if package.returncode or not os.access("/usr/bin/7z", os.X_OK):
             send_error(req_id, "ENOENT", "Install the 7zip package to enable archive tools")
             return
     class Reported(Exception):
@@ -4936,7 +4942,7 @@ def op_sevenzip(req, event):
         if not lock.acquire(blocking=False):
             raise sevenzip.ArchiveError("Another archive operation is running; try again")
         try:
-                result = sevenzip.process(binary, req, event, conflict, deliver, confirm)
+                result = sevenzip.process(sevenzip_program(), req, event, conflict, deliver, confirm)
         finally:
             lock.release()
         rows = result.pop("rows", [])
@@ -4955,6 +4961,7 @@ CANCELLABLE_OPS = {
     "list": op_list,
     "search": op_search,
     "du": op_du,
+    "linkoder": op_linkoder,
     "copy": lambda r, c: op_copy_move(r, c, False),
     "move": lambda r, c: op_copy_move(r, c, True),
     "mounturi": op_mounturi,
@@ -5011,9 +5018,6 @@ SIMPLE_OPS = {
     "unwatch": op_unwatch,
     "baricon": op_baricon,
     "barsettings": op_barsettings,
-    "lnkreencode": op_lnkreencode,
-    "lnkrclipboard": op_lnkrclipboard,
-    "lnkrkill": op_lnkrkill,
 }
 
 def dispatch(req):

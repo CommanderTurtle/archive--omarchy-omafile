@@ -52,8 +52,8 @@
       "lnkrVariant": "v3",
       "lnkrLauncher": "",
       "lnkrLauncherCommand": "",
-      "lnkrLinkBase": "a.shel.sh",
-      "lnkrMakeBase": "app.shel.sh/make",
+      "lnkrLinkBase": "",
+      "lnkrMakeBase": "",
       "sevenZipEnabled": false
     },
     "schema": [

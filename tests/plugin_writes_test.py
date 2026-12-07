@@ -18,7 +18,7 @@ class PluginWrites(unittest.TestCase):
                 shutil.copyfile(source / name, plugin / name)
             before = sorted(plugin.rglob("*"))
             reqs = [{"op": "sevenzip", "action": "closeInside", "id": 1, "path": "/missing"},
-                    {"op": "lnkreencode", "id": 2, "path": "/"}]
+                    {"op": "linkoder", "id": 2, "path": "relative"}]
             env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX", "PYTHONPATH")}
             cache = Path(tmp) / "cache"
             env["XDG_CACHE_HOME"] = str(cache)
@@ -27,7 +27,7 @@ class PluginWrites(unittest.TestCase):
                                     text=True, check=True, timeout=15)
             replies = {m["id"]: m for m in map(json.loads, result.stdout.splitlines())}
             self.assertEqual(replies[1]["t"], "done")
-            self.assertEqual(replies[2]["code"], "ELNKR")
+            self.assertEqual(replies[2]["code"], "EINVAL")
             self.assertEqual(sorted(plugin.rglob("*")), before)
             cached = {p.name.split(".")[0] for p in (cache / "omafile" / "pycache").rglob("*.pyc")}
             self.assertTrue({"sevenzip", "sevenzip_layers", "linkoding"} <= cached, cached)

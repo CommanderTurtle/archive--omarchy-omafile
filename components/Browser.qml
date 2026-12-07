@@ -19,6 +19,7 @@ Item {
 
   property bool pickerWindow: false
   property var pickerRequest: null
+  Linkoder { id: linkoder; browser: root }
 
   property bool split: false
   property int activeSide: 0
@@ -1250,9 +1251,6 @@ Item {
       items.push({ key: "open", label: "Open", glyph: Icons.actionGlyph("open"), hint: "Enter" })
       items.push({ key: "openwith", label: "Open with", glyph: Icons.actionGlyph("open") })
       items.push({ key: "editor", label: "Open in editor", glyph: Icons.actionGlyph("editor") })
-      // Ln.kr row: visible only when exactly one file is selected.
-      if (p.selectedCount === 1 && !entry.isDir && root.boolSetting("lnkrEnabled", false))
-        items.push({ key: "lnkr", label: "", glyph: "", kind: "lnkr" })
       if (!picking && sevenEnabled && sevenExtensions.length) {
         const targets = compressTargets(entry)
         if (targets.length) {
@@ -1270,6 +1268,8 @@ Item {
       items.push({ key: "copy", label: "Copy", glyph: Icons.actionGlyph("copy"), hint: "Ctrl+C" })
       items.push({ key: "paste", label: "Paste", glyph: Icons.actionGlyph("paste"), hint: "Ctrl+V", disabled: !service })
       items.push({ key: "copypath", label: "Copy path", glyph: Icons.actionGlyph("copy") })
+      if (linkoder.canLink(entry))
+        items.push({ key: "linkoder", kind: "linkoder", label: "Linkoder" })
       if (entry.isLink && !entry.isBroken && entry.linkTarget)
         items.push({ key: "reveallink", label: "Go to Symlink Location", glyph: Icons.actionGlyph("open") })
       separator()
@@ -1570,6 +1570,7 @@ Item {
       runZoom(key.substring(5))
       return
     }
+    if (key === "linkoder") { linkoder.launch(linkoder.cursor, shiftHeld); return }
     if (key.indexOf("place:") === 0) {
       var row = menuEntry
       menuOpen = false
@@ -1581,11 +1582,6 @@ Item {
     }
     var p = activePane()
     var entry = menuEntry
-    if (key.indexOf("lnkr:") === 0) {
-      var parts = key.split(":")
-      runLnkr(parts[1], parts[2] === "copy")
-      return
-    }
     menuOpen = false
     menuKind = ""
     if (!pickAllows(key)) return
@@ -1639,50 +1635,6 @@ Item {
       showDialog("settings", "Settings", "", null)
     }
     else if (key === "shortcuts") showDialog("shortcuts", "Keyboard shortcuts", "", null)
-  }
-  function lnkrVariant() {
-    var v = service ? service.settingNow("lnkrVariant", "v3") : "v3"
-    v = String(v || "v3")
-    return (v === "v1" || v === "v2" || v === "v3" || v === "v4") ? v : "v3"
-  }
-  function lnkrEncode(path, mode, onDone, onError) {
-    service.request({ op: "lnkreencode", path: path, mode: mode, variant: lnkrVariant(),
-      linkBase: textSetting("lnkrLinkBase", "a.shel.sh"), makeBase: textSetting("lnkrMakeBase", "app.shel.sh/make") }, {
-      onDone: m => m.url ? onDone(String(m.url)) : onError("No link returned"),
-      onError: e => onError(String(e.message || "Encode failed"))
-    })
-  }
-  function lnkrCopy(text, label) {
-    service.request({ op: "lnkrclipboard", text: text }, {
-      onDone: function () { statusText = "Ln.kr: " + label + " copied" },
-      onError: function (m) { statusText = "Ln.kr: " + (m.message || "clipboard failed") }
-    })
-  }
-  function lnkrOpen(url, mode) {
-    if (url.length > 120000) {
-      lnkrCopy(url, mode)
-      return
-    }
-    const error = service.openLinkoderUrl(url)
-    statusText = error || ("Ln.kr: " + mode + " opened")
-  }
-  function runLnkr(mode, copyOnly) {
-    var entry = menuEntry
-    if (!entry || entry.isDir) return
-    menuOpen = false
-    var name = String(entry.name || "")
-    if (copyOnly) {
-      statusText = "Ln.kr: encoding " + name
-      lnkrEncode(entry.path, mode, function (url) {
-        var hash = url.indexOf("#") >= 0 ? url.slice(url.indexOf("#")) : url
-        lnkrCopy(hash, "hashtag")
-      }, function (msg) { statusText = "Ln.kr: " + msg })
-      return
-    }
-    statusText = "Ln.kr: encoding " + name
-    lnkrEncode(entry.path, mode, function (url) {
-      lnkrOpen(url, mode)
-    }, function (msg) { statusText = "Ln.kr: " + msg })
   }
   function runZoom(action) {
     if (action === "in") nudgeViewScale(0.1)
@@ -2144,6 +2096,7 @@ Item {
   }
 
   function closeMenu() {
+    linkoder.cursor = 0
     menuOpen = false
     menuKind = ""
     menuCursor = -1
@@ -2286,6 +2239,16 @@ Item {
     if (event.key === Qt.Key_Up) { moveMenuCursor(-1); return true }
     if (event.key === Qt.Key_Home) { menuCursor = firstMenuIndex(); return true }
     if (event.key === Qt.Key_End) { menuCursor = lastMenuIndex(); return true }
+    if (menuCursor >= 0 && menuActions[menuCursor] && menuActions[menuCursor].kind === "linkoder") {
+      if (event.key === Qt.Key_Left || event.key === Qt.Key_Right) {
+        linkoder.cursor = (linkoder.cursor + (event.key === Qt.Key_Right ? 1 : 2)) % 3
+        return true
+      }
+      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+        linkoder.launch(linkoder.cursor, event.modifiers & Qt.ShiftModifier)
+        return true
+      }
+    }
     if (menuKind === "view") {
       var onZoom = menuCursor >= 0 && menuCursor < menuActions.length
         && menuActions[menuCursor].kind === "zoom"
@@ -3089,18 +3052,17 @@ Item {
             readonly property bool isHeader: modelData.kind === "header"
             readonly property bool isZoom: modelData.kind === "zoom"
             readonly property bool isSeven: modelData.kind === "sevenzip"
-            readonly property bool isLnkr: modelData.kind === "lnkr" || isSeven
             readonly property bool highlighted: !modelData.disabled && !isHeader
               && (root.menuCursor === index || (itemHover.hovered && !isZoom))
             width: menuColumn.width
-            height: modelData.label === "" ? (isLnkr ? Style.space(24) : Style.space(7))
+            height: modelData.label === "" ? (isSeven ? Style.space(24) : Style.space(7))
               : (isHeader ? Style.space(20) : Style.space(24))
 
             Rectangle {
               anchors.centerIn: parent
               width: parent.width - Style.space(8)
               height: 1
-              visible: modelData.label === "" && !menuRow.isLnkr
+              visible: modelData.label === "" && !menuRow.isSeven
               color: Util.alpha(Color.menu.text, 0.15)
             }
 
@@ -3121,11 +3083,12 @@ Item {
               anchors.fill: parent
               visible: modelData.label !== "" && !menuRow.isHeader
               radius: Style.cornerRadius
-              color: menuRow.highlighted ? Color.menu.selectedBackground : "transparent"
+              color: menuRow.highlighted && modelData.kind !== "linkoder" ? Color.menu.selectedBackground : "transparent"
 
               HoverHandler { id: itemHover }
 
               Row {
+                visible: menuRow.modelData.kind !== "linkoder"
                 anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.leftMargin: Style.space(8)
@@ -3168,8 +3131,15 @@ Item {
 
               MouseArea {
                 anchors.fill: parent
-                enabled: !modelData.disabled && !menuRow.isZoom
+                enabled: !modelData.disabled && !menuRow.isZoom && modelData.kind !== "linkoder"
                 onClicked: root.runAction(modelData.key)
+              }
+
+              Loader {
+                active: menuRow.modelData.kind === "linkoder"
+                anchors.centerIn: parent
+                height: parent.height
+                sourceComponent: LinkoderMenu { tool: linkoder; current: root.menuCursor === menuRow.index }
               }
 
               Row {
@@ -3221,17 +3191,13 @@ Item {
               anchors.horizontalCenter: parent.horizontalCenter
               anchors.verticalCenter: parent.verticalCenter
               spacing: 0
-              visible: menuRow.isLnkr
+              visible: menuRow.isSeven
               Repeater {
                 model: menuRow.isSeven ? [
                   { mode: "extract", label: "7z-ex", first: true, disabled: !menuRow.modelData.readable },
                   { mode: "create", label: "7z-co", first: false },
                   { mode: "view", label: "7z-vi", first: false, disabled: !menuRow.modelData.readable }
-                ] : [
-                  { mode: "rich", label: "link", first: true },
-                  { mode: "safe", label: "safe", first: false },
-                  { mode: "make", label: "make", first: false }
-                ]
+                ] : []
                 delegate: Row {
                   required property var modelData
                   spacing: 0
@@ -3247,20 +3213,16 @@ Item {
                   Text {
                     textFormat: Text.PlainText
                     text: modelData.label
-                    color: lnkrItemHover.hovered ? Color.menu.selectedText : Color.menu.text
+                    color: sevenItemHover.hovered ? Color.menu.selectedText : Color.menu.text
                     opacity: modelData.disabled ? 0.35 : 1
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     anchors.verticalCenter: parent.verticalCenter
-                    HoverHandler { id: lnkrItemHover }
+                    HoverHandler { id: sevenItemHover }
                     MouseArea {
                       anchors.fill: parent
                       enabled: !modelData.disabled
-                      onClicked: function (mouse) {
-                        var copyOnly = (mouse.modifiers & Qt.ShiftModifier) !== 0
-                        if (menuRow.isSeven) root.sevenAction(modelData.mode)
-                        else root.runLnkr(modelData.mode, copyOnly)
-                      }
+                      onClicked: root.sevenAction(modelData.mode)
                     }
                   }
                 }
@@ -4126,6 +4088,12 @@ Item {
                   }
                 }
 
+                Loader {
+                  width: settingsColumn.width
+                  active: root.dialogMode === "settings" && root.settingsSection === "linkoder"
+                  visible: active
+                  sourceComponent: LinkoderSettings { browser: root }
+                }
                 Column {
                   width: settingsColumn.width
                   spacing: Style.space(4)
@@ -4271,80 +4239,6 @@ Item {
                     color: Util.alpha(Color.popups.text, 0.5)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
-                  }
-                }
-                Column {
-                  width: settingsColumn.width
-                  spacing: Style.space(4)
-                  visible: root.settingsSection === "linkoder"
-
-                  Toggle {
-                    width: parent.width
-                    label: "Enable Linkoder"
-                    description: "Show the ln.kr encode row in the context menu"
-                    checked: root.boolSetting("lnkrEnabled", false)
-                    onClicked: root.applySettingNow("lnkrEnabled", !checked)
-                  }
-
-                  Dropdown {
-                    width: parent.width
-                    label: "Ln.kr version"
-                    visible: root.boolSetting("lnkrEnabled", false)
-                    value: root.textSetting("lnkrVariant", "v3")
-                    options: [
-                      { label: "v1", value: "v1" },
-                      { label: "v2", value: "v2" },
-                      { label: "v3", value: "v3" },
-                      { label: "v4", value: "v4" }
-                    ]
-                    onChanged: function (v) { root.applySettingNow("lnkrVariant", v) }
-                  }
-
-                  Loader {
-                    width: parent.width
-                    active: root.dialogMode === "settings" && root.settingsSection === "linkoder" && root.boolSetting("lnkrEnabled", false)
-                    visible: active
-                    sourceComponent: LinkoderLauncher { service: root.service }
-                  }
-
-                  Repeater {
-                    model: root.boolSetting("lnkrEnabled", false) ? [
-                      { key: "lnkrLinkBase", label: "Link URL", base: "a.shel.sh" },
-                      { key: "lnkrMakeBase", label: "Make URL", base: "app.shel.sh/make" }
-                    ] : []
-                    Column {
-                      required property var modelData
-                      width: settingsColumn.width
-                      PanelSectionHeader { width: parent.width; text: modelData.label }
-                      EditField {
-                        width: parent.width
-                        clipboardSource: root.service
-                        text: root.textSetting(modelData.key, modelData.base)
-                        placeholderText: modelData.base
-                        onEditingFinished: {
-                          const value = text.trim().replace(/\/+$/, "") || modelData.base
-                          if (value !== root.textSetting(modelData.key, modelData.base)) root.applySettingNow(modelData.key, value)
-                        }
-                      }
-                    }
-                  }
-                  Text {
-                    width: parent.width
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                    color: Color.popups.text
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption
-                    text: "Chromium Browsers can understand 1mil characters in the URL. "
-                      + "\nThese are made for sharing small (< ~1mb) files, and/or pretty-viewing markdown."
-                      + "\nLnKr is a static link previewer, along with MkIt. "
-                      + "\nThey are repo-agnostic forks of p2r3's ha.mr (link compressor) and convert.to.it (file converter). Both are static github pages sites. "
-                      + "\nYour own fork's LnKr can be made aware of MkIt's baseURL if choosing to self-host."
-                      + "\nThey can be put on any subdomain or site of your own."
-                      + "\nYou can host them yourself (enable github pages, use CommanderTurtle/ln.kr & CommanderTurtle/mk.it and turn pages on). "
-                      + "\nOr, use the fork's native static pages (a.shel.sh and app.shel.sh/make)"
-                      + "\nThey're static html pages with no backend, entirely reliant on js and utilizing no network-activity."
-                      + "\nLast checked good sha-hashes at 0a814e8 + 28842c9"
                   }
                 }
                 Column {
@@ -4748,9 +4642,9 @@ Item {
       { key: "view", label: "View size" },
       { key: "deleting", label: "Deleting" },
       { key: "commands", label: "Commands" },
+      { key: "linkoder", label: "Linkoder" },
       { key: "bar", label: "Bar and trash" },
       { key: "drives", label: "Drives" },
-      { key: "linkoder", label: "Linkoder" },
       { key: "sevenzip", label: "7-Zip" }
     ]
   }

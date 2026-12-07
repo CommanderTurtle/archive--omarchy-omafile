@@ -263,6 +263,14 @@ Replies `done` with `text`, the clipboard's plain text, for pasting into a text 
 At most 64 KB; more fails with `E2BIG`. Text fields never read the clipboard through
 Qt, so this is the only path clipboard text takes into the shell.
 
+### linkoder
+
+```json
+{"id":1,"op":"linkoder","path":"/home/me/notes.md","mode":"rich","variant":"v3","fragment":false}
+```
+
+Encode one regular file with `rich`, `safe` or `make`. `variant` accepts `v1` through `v4`. Optional `linkBase` and `makeBase` override the viewers. On success, `done` contains `url` to open, `copied: "fragment"` for a Shift action, or `copied: "url"` when the full URL exceeds 120,000 bytes. Clipboard writes use stdin. A fragment over 1,000,000 bytes after the encoder's fallback is an error. Supports `cancel`; failures return `ELNKR`, `EINVAL` or `ECANCELED`.
+
 ### samedev
 
 ```

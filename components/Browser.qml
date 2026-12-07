@@ -1251,6 +1251,8 @@ Item {
       items.push({ key: "open", label: "Open", glyph: Icons.actionGlyph("open"), hint: "Enter" })
       items.push({ key: "openwith", label: "Open with", glyph: Icons.actionGlyph("open") })
       items.push({ key: "editor", label: "Open in editor", glyph: Icons.actionGlyph("editor") })
+      if (linkoder.canLink(entry))
+        items.push({ key: "linkoder", kind: "linkoder", label: "Linkoder" })
       if (!picking && sevenEnabled && sevenExtensions.length) {
         const targets = compressTargets(entry)
         if (targets.length) {
@@ -1268,8 +1270,6 @@ Item {
       items.push({ key: "copy", label: "Copy", glyph: Icons.actionGlyph("copy"), hint: "Ctrl+C" })
       items.push({ key: "paste", label: "Paste", glyph: Icons.actionGlyph("paste"), hint: "Ctrl+V", disabled: !service })
       items.push({ key: "copypath", label: "Copy path", glyph: Icons.actionGlyph("copy") })
-      if (linkoder.canLink(entry))
-        items.push({ key: "linkoder", kind: "linkoder", label: "Linkoder" })
       if (entry.isLink && !entry.isBroken && entry.linkTarget)
         items.push({ key: "reveallink", label: "Go to Symlink Location", glyph: Icons.actionGlyph("open") })
       separator()

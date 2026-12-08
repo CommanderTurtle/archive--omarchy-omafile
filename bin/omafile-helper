@@ -853,7 +853,9 @@ def op_resolve(req):
             info["applyAll"] = apply_all
             info["event"].set()
 
-def op_copy_move(req, cancel_event, is_move, complete=send_done):
+def op_copy_move(req, cancel_event, is_move, complete=None):
+    if complete is None:
+        complete = send_done
     req_id = req["id"]
     sources = req.get("sources") or []
     dest = req.get("dest")
@@ -5008,6 +5010,7 @@ SIMPLE_OPS = {
     "cliptext": op_cliptext,
     "clipimage": op_clipimage,
     "clipclear": op_clipclear,
+    "samedev": op_samedev,
     "stat": op_stat,
     "peek": op_peek,
     "transcode": op_transcode,

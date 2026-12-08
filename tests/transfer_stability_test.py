@@ -27,7 +27,7 @@ def helper_functions(*names):
 
 class CopyFallbackTests(unittest.TestCase):
     def test_replace_all_for_files_does_not_remove_a_directory_without_asking(self):
-        ns = helper_functions("resolve_conflict")
+        ns = helper_functions("resolve_conflict", "wait_resolution")
         messages = []
         def choose_skip(message):
             messages.append(message)

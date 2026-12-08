@@ -29,6 +29,7 @@ C.Popup {
   property var incoming: []
   property bool mutableArchive: false
   property bool storing: false
+  property int percent: -1
   property string details: ""
   property var filtered: []
   readonly property int count: Object.keys(chosen).length
@@ -129,6 +130,7 @@ C.Popup {
     const archive = path
     const current = ++generation
     storing = action === "create" || action === "add"
+    percent = -1
     message = "7-Zip: " + action + "…"
     let entries = []
     job = service.request(Object.assign({ op: "sevenzip", action: action, path: path, folder: folder, nested: layer ? layer.token : "",
@@ -137,17 +139,17 @@ C.Popup {
         if (current !== generation) return
         if (m.t === "entries") entries.push(...m.rows)
         if (m.t === "conflict" || m.t === "archiveWarning") { collision = m; applyAll.checked = false }
-        if (m.t === "progress" && m.current) message = Model.basename(m.current)
+        if (m.t === "progress") { percent = Math.max(0, Math.min(100, Number(m.percent) || 0)); if (m.current) message = Model.basename(m.current) }
       },
       onDone: m => {
         if (current !== generation) { if (m.nested) closeLayer(m.nested, archive); return }
-        job = 0; collision = null
+        job = 0; collision = null; percent = -1
         let errors = m.errors || []
         if (m.warnings && m.warnings.length) logText = m.warnings.join("\n")
         message = errors.length ? errors[0].message : (m.skipped ? m.skipped + " skipped" : "")
         if (done) done(m, entries)
       },
-      onError: m => { if (current === generation) { job = 0; collision = null; message = m.message || "7-Zip failed" } }
+      onError: m => { if (current === generation) { job = 0; collision = null; percent = -1; message = m.message || "7-Zip failed" } }
     })
   }
   function reload(note) {
@@ -371,6 +373,20 @@ C.Popup {
           C.Button { required property var modelData; text: modelData[0]; onClicked: panel.answer(modelData[1]) }
         }
         C.CheckBox { id: applyAll; text: "Do for all"; visible: panel.collision && !panel.warningOpen && !panel.collision.folders }
+      }
+    }
+    Rectangle {
+      Layout.fillWidth: true
+      visible: panel.percent >= 0
+      height: Style.space(4)
+      radius: height / 2
+      color: Commons.Util.alpha(Commons.Color.popups.text, 0.15)
+      Rectangle {
+        width: parent.width * Math.max(0, Math.min(100, panel.percent)) / 100
+        height: parent.height
+        radius: parent.radius
+        color: Commons.Color.accent
+        Behavior on width { NumberAnimation { duration: 120 } }
       }
     }
     Item { Layout.fillHeight: true; visible: panel.mode === "create" || panel.extracting }

@@ -4932,6 +4932,9 @@ def op_sevenzip(req, event):
         if package.returncode or not os.access("/usr/bin/7z", os.X_OK):
             send_error(req_id, "ENOENT", "Install the 7zip package to enable archive tools")
             return
+    def progress(percent, current):
+        emit(dict(t="progress", id=req_id, percent=percent, current=current))
+
     class Reported(Exception):
         pass
     state = {"hasFolders": any(os.path.isdir(p) for p in req.get("sources", []))}
@@ -4963,7 +4966,7 @@ def op_sevenzip(req, event):
         if not lock.acquire(blocking=False):
             raise sevenzip.ArchiveError("Another archive operation is running; try again")
         try:
-                result = sevenzip.process(sevenzip_program(), req, event, conflict, deliver, confirm)
+                result = sevenzip.process(sevenzip_program(), req, event, conflict, deliver, confirm, progress)
         finally:
             lock.release()
         rows = result.pop("rows", [])

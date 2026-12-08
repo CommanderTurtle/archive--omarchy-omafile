@@ -123,6 +123,20 @@ class ArchiveWorkflow(unittest.TestCase):
         self.call("extract", dest=str(self.dest))
         self.assertEqual(next(self.dest.iterdir()).read_text(), "one")
 
+    def test_progress_events_report_the_percentage(self):
+        bulk = self.base / "bulk.bin"
+        bulk.write_bytes(os.urandom(16 << 20))
+        marks = []
+        z.process(self.exe, dict(path=str(self.archive), action="create", format="7z", sources=[str(bulk)]),
+                  threading.Event(), lambda *_: "overwrite", lambda paths, dest: {}, lambda message: True,
+                  lambda percent, current: marks.append((percent, current)))
+        values = [value for value, _ in marks]
+        self.assertTrue(values, marks)
+        self.assertTrue(all(0 <= value <= 100 for value in values), values)
+        self.assertTrue(all(one <= two for one, two in zip(values, values[1:])), values)
+        self.assertGreater(values[-1], 0, values)
+        self.assertIn("bulk.bin", [name for _, name in marks], marks)
+
     def test_a_chosen_link_is_archived_as_its_target(self):
         os.symlink(self.file("real.txt", "target"), str(self.base / "alias.txt"))
         folder = self.base / "src"

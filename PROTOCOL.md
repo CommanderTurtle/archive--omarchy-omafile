@@ -535,7 +535,7 @@ The optional `7z-ex` dialog uses `{"op":"sevenzip","action":"extract","path":"/a
 
 For nested browsing, `openInside` takes a `member` and returns a `nested` handle. Pass the handle with the original archive path for further list, extract, move or open requests; release it with `closeInside`. Moving out of a writable chain updates the original only after successful delivery and repacking. An `archiveWarning` event waits for a matching `resolve` sequence: `continue`, `continueAll` (this job only), or `cancel`.
 
-The optional `7z-co` dialog takes writable formats from `sevenzip/probe`. For `create`, use `format: "tar", compression: "xz"` to stream a TAR into XZ, omit `compression` for a plain TAR, or use `format: "xz"` for one file. The probe's `streams` are the available compression choices. A source that is itself a link is stored as its target; a link or special file met inside a walked folder is never followed, is left out, is listed in an `archiveWarning` and is counted in `skipped`.
+The optional `7z-co` dialog takes writable formats from `sevenzip/probe`. For `create`, use `format: "tar", compression: "xz"` to stream a TAR into XZ, omit `compression` for a plain TAR, or use `format: "xz"` for one file. The probe's `streams` are the available compression choices. A source that is itself a link is stored as its target; a link or special file met inside a walked folder is never followed, is left out, is listed in an `archiveWarning` and is counted in `skipped`, as is an entry whose name 7-Zip cannot address (a control character, or a path longer than 4096 characters or 512 folders); naming such a source directly is still refused.
 
 ### compress
 

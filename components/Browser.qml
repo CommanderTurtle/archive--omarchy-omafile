@@ -63,6 +63,7 @@ Item {
   function checkArchiveEntry() {
     if (sevenProbe && service) service.cancel(sevenProbe)
     sevenProbe = 0; sevenReadablePath = ""
+    sevenCursor = 1
     if (!menuOpen || menuKind !== "" || !sevenEnabled || !sevenExtensions.length || picking || !menuEntry || menuEntry.isDir || menuEntry.isBroken || menuEntry.isLink) return
     const entries = compressTargets(menuEntry)
     if (entries.length !== 1) return
@@ -90,6 +91,19 @@ Item {
     if (!targets.length || !pickAllows(action === "create" ? "compress" : "extract")) return
     closeMenu()
     archivePanel.start(action, targets)
+  }
+  readonly property bool sevenAvailable: sevenEnabled && Object.keys(sevenFormats).length > 0
+  property int sevenCursor: 1
+  readonly property var sevenActions: ["extract", "create", "view"]
+  function sevenAllowed(index) {
+    return index === 1 || (!!sevenReadablePath && !!menuEntry && menuEntry.path === sevenReadablePath)
+  }
+  function sevenLaunch(index) {
+    if (!sevenAvailable || picking || !sevenAllowed(index)) return
+    const targets = compressTargets(menuEntry)
+    if (!targets.length || (index !== 1 && targets.length !== 1)) return
+    closeMenu()
+    archivePanel.start(sevenActions[index], targets)
   }
   ArchivePanel {
     id: archivePanel
@@ -1559,6 +1573,7 @@ Item {
     })
   }
   function runAction(key) {
+    if (key === "sevenzip") { sevenLaunch(sevenCursor); return }
     if (key.indexOf("drop:") === 0) {
       var drop = pendingDrop
       var action = key.substring(5)
@@ -2103,15 +2118,51 @@ Item {
     keyCatcher.forceActiveFocus()
   }
 
+  property int toolChoice: -1
+  onMenuCursorChanged: toolChoice = -1
+
+  function isToolItem(item) {
+    return !!item && (item.kind === "linkoder" || item.kind === "sevenzip")
+  }
+
+  function toolAllowed(item, index) {
+    return item.kind === "sevenzip" ? sevenAllowed(index) : true
+  }
+
+  function firstToolChoice(item) {
+    for (var spread = 0; spread < 3; spread++) {
+      var low = 1 - spread, high = 1 + spread
+      if (low >= 0 && toolAllowed(item, low)) return low
+      if (high <= 2 && toolAllowed(item, high)) return high
+    }
+    return -1
+  }
+
+  function stepToolChoice(item, direction) {
+    if (toolChoice < 0) { toolChoice = firstToolChoice(item); return }
+    for (var step = 0; step < 3; step++) {
+      toolChoice = (toolChoice + direction + 3) % 3
+      if (toolAllowed(item, toolChoice)) return
+    }
+  }
+
+  function runToolChoice(item, copyOnly) {
+    if (toolChoice < 0) { toolChoice = firstToolChoice(item); return }
+    if (!toolAllowed(item, toolChoice)) return
+    if (item.kind === "sevenzip") { sevenCursor = toolChoice; sevenLaunch(toolChoice); return }
+    linkoder.cursor = toolChoice
+    linkoder.launch(linkoder.cursor, copyOnly)
+  }
+
   function firstMenuIndex() {
     for (var i = 0; i < menuActions.length; i++)
-      if (menuActions[i].label !== "" && !menuActions[i].disabled) return i
+      if ((menuActions[i].label !== "" || isToolItem(menuActions[i])) && !menuActions[i].disabled) return i
     return -1
   }
 
   function lastMenuIndex() {
     for (var i = menuActions.length - 1; i >= 0; i--)
-      if (menuActions[i].label !== "" && !menuActions[i].disabled) return i
+      if ((menuActions[i].label !== "" || isToolItem(menuActions[i])) && !menuActions[i].disabled) return i
     return -1
   }
 
@@ -2123,14 +2174,16 @@ Item {
       if (index < 0) index = menuActions.length - 1
       if (index >= menuActions.length) index = 0
       var item = menuActions[index]
-      if (item.label !== "" && !item.disabled) { menuCursor = index; return }
+      if ((item.label !== "" || isToolItem(item)) && !item.disabled) { menuCursor = index; return }
     }
   }
 
   function activateMenuCursor() {
     if (menuCursor < 0 || menuCursor >= menuActions.length) return
     var item = menuActions[menuCursor]
-    if (!item || item.label === "" || item.disabled) return
+    if (!item || item.disabled) return
+    if (isToolItem(item)) { runToolChoice(item, false); return }
+    if (item.label === "") return
     if (item.kind === "zoom") {
       runAction(item.key)
       return
@@ -2234,21 +2287,22 @@ Item {
   }
 
   function handleMenuKey(event) {
+    if (menuCursor >= 0 && isToolItem(menuActions[menuCursor])) {
+      var tool = menuActions[menuCursor]
+      if (event.key === Qt.Key_Left || event.key === Qt.Key_Right) {
+        stepToolChoice(tool, event.key === Qt.Key_Right ? 1 : -1)
+        return true
+      }
+      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+        runToolChoice(tool, !!(event.modifiers & Qt.ShiftModifier))
+        return true
+      }
+    }
     if (event.key === Qt.Key_Escape) { closeMenu(); return true }
     if (event.key === Qt.Key_Down) { moveMenuCursor(1); return true }
     if (event.key === Qt.Key_Up) { moveMenuCursor(-1); return true }
     if (event.key === Qt.Key_Home) { menuCursor = firstMenuIndex(); return true }
     if (event.key === Qt.Key_End) { menuCursor = lastMenuIndex(); return true }
-    if (menuCursor >= 0 && menuActions[menuCursor] && menuActions[menuCursor].kind === "linkoder") {
-      if (event.key === Qt.Key_Left || event.key === Qt.Key_Right) {
-        linkoder.cursor = (linkoder.cursor + (event.key === Qt.Key_Right ? 1 : 2)) % 3
-        return true
-      }
-      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
-        linkoder.launch(linkoder.cursor, event.modifiers & Qt.ShiftModifier)
-        return true
-      }
-    }
     if (menuKind === "view") {
       var onZoom = menuCursor >= 0 && menuCursor < menuActions.length
         && menuActions[menuCursor].kind === "zoom"
@@ -3197,6 +3251,7 @@ Item {
                 ]
                 delegate: Row {
                   required property var modelData
+                  required property int index
                   spacing: 0
                   Text {
                     textFormat: Text.PlainText
@@ -3210,7 +3265,8 @@ Item {
                   Text {
                     textFormat: Text.PlainText
                     text: modelData.label
-                    color: toolItemHover.hovered ? Color.menu.selectedText : Color.menu.text
+                    color: toolItemHover.hovered || (menuRow.highlighted && root.toolChoice === index)
+                      ? Color.menu.selectedText : Color.menu.text
                     opacity: modelData.disabled ? 0.35 : 1
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption

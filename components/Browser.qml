@@ -2146,9 +2146,18 @@ Item {
     }
   }
 
+  function toolOptionCount(item) {
+    var count = 0
+    for (var i = 0; i < 3; i++) if (toolAllowed(item, i)) count++
+    return count
+  }
+
   function runToolChoice(item, copyOnly) {
-    if (toolChoice < 0) { toolChoice = firstToolChoice(item); return }
-    if (!toolAllowed(item, toolChoice)) return
+    if (toolChoice < 0) {
+      toolChoice = firstToolChoice(item)
+      if (toolOptionCount(item) > 1) return
+    }
+    if (toolChoice < 0 || !toolAllowed(item, toolChoice)) return
     if (item.kind === "sevenzip") { sevenCursor = toolChoice; sevenLaunch(toolChoice); return }
     linkoder.cursor = toolChoice
     linkoder.launch(linkoder.cursor, copyOnly)
@@ -3265,7 +3274,9 @@ Item {
                   Text {
                     textFormat: Text.PlainText
                     text: modelData.label
-                    color: toolItemHover.hovered || (menuRow.highlighted && root.toolChoice === index)
+                    color: toolItemHover.hovered || (root.menuCursor === menuRow.index
+                      && (root.toolChoice === index
+                        || (root.toolChoice < 0 && root.toolAllowed(menuRow.modelData, index))))
                       ? Color.menu.selectedText : Color.menu.text
                     opacity: modelData.disabled ? 0.35 : 1
                     font.family: Style.font.family

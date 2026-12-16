@@ -1,6 +1,7 @@
 import QtQuick 6.11
 import QtQuick.Controls as Controls
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Model.js" as Model
 import "../Icons.js" as Icons
@@ -56,6 +57,7 @@ Item {
 
   function fraction(t) {
     if (t.state === "done") return 1
+    if (t.op === "transcode") return t.filesTotal > 0 ? Math.max(0, Math.min(1, t.files / t.filesTotal)) : 0
     return t.total > 0 ? Math.max(0, Math.min(1, t.bytes / t.total)) : 0
   }
 
@@ -72,7 +74,8 @@ Item {
     if (t.state === "paused") return "Waiting for a decision"
     if (t.op === "extract" && t.total <= 0) return "Extracting"
     if (t.op === "compress" && t.total <= 0) return "Compressing"
-    if (t.op === "transcode" && t.total <= 0) return "Transcoding"
+    if (t.op === "transcode")
+      return t.filesTotal > 1 ? "Transcoding " + Math.min(t.files + 1, t.filesTotal) + " of " + t.filesTotal : "Transcoding"
     var line = Model.formatSize(t.bytes) + " of " + Model.formatSize(t.total)
     if (t.rate > 0) {
       line += "   " + Model.formatRate(t.rate)
@@ -88,15 +91,15 @@ Item {
       out.push({ key: "To", value: shortPath(t.result || t.dest) })
       if (t.files > 0) out.push({ key: "Files", value: String(t.files) })
       if (t.total > 0) out.push({ key: "Read", value: Model.formatSize(t.bytes) + " of " + Model.formatSize(t.total) })
+    } else if (t.op === "transcode") {
+      out.push({ key: "What", value: "Transcoding " + Model.formatCount(Number(t.count) || 1, "item", "items") + " to " + String(t.label || "") })
+      out.push({ key: "To", value: shortPath(t.dest) })
+      if (t.filesTotal > 0) out.push({ key: "Files", value: t.files + " of " + t.filesTotal })
     } else if (t.op === "compress") {
       out.push({ key: "What", value: "Compressing " + Model.formatCount(Number(t.count) || 1, "item", "items") })
       out.push({ key: "To", value: shortPath(t.result || Model.joinPath(t.dest, String(t.label || ""))) })
       if (t.files > 0) out.push({ key: "Files", value: String(t.files) })
       if (t.total > 0) out.push({ key: "Size", value: Model.formatSize(t.bytes) + " of " + Model.formatSize(t.total) })
-    } else if (t.op === "transcode") {
-      out.push({ key: "What", value: "Transcoding " + Model.formatCount(Number(t.count) || 1, "item", "items") + " to " + String(t.label || "") })
-      out.push({ key: "Where", value: shortPath(t.result || t.dest) })
-      if (t.files > 0) out.push({ key: "Files", value: String(t.files) + " of " + String(t.filesTotal || t.files) })
     } else {
       var verb = t.op === "move" ? "Moving" : "Copying"
       out.push({ key: "What", value: verb + " " + Model.formatCount(Number(t.count) || 1, "item", "items") })
@@ -122,9 +125,9 @@ Item {
     id: card
     width: parent.width
     height: header.height + Math.min(list.implicitHeight, Style.space(320)) + Style.space(14)
-    color: Color.popups.background
+    color: Commons.Color.popups.background
     border.width: Math.max(1, Style.space(1))
-    border.color: Color.popups.border
+    border.color: Commons.Color.popups.border
     radius: Style.cornerRadius
 
     Item {
@@ -145,7 +148,7 @@ Item {
         Text {
           textFormat: Text.PlainText
           text: "Transfers"
-          color: Color.popups.text
+          color: Commons.Color.popups.text
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
         }
@@ -156,7 +159,7 @@ Item {
             ? Model.formatCount(transferBar.running, "running", "running")
               + (transferBar.finished > 0 ? ", " + transferBar.finished + " done" : "")
             : "All done"
-          color: Util.alpha(Color.popups.text, 0.5)
+          color: Util.alpha(Commons.Color.popups.text, 0.5)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
         }
@@ -190,7 +193,7 @@ Item {
       anchors.left: parent.left
       anchors.right: parent.right
       height: 1
-      color: Util.alpha(Color.popups.text, 0.1)
+      color: Util.alpha(Commons.Color.popups.text, 0.1)
     }
 
     Flickable {
@@ -220,7 +223,7 @@ Item {
           delegate: Column {
             id: entry
             required property var modelData
-            readonly property var item: transferBar.byId[modelData] || ({ id: modelData, label: "", state: "done", bytes: 0, total: 0 })
+            readonly property var item: transferBar.byId[modelData] || ({ id: modelData, state: "done", bytes: 0, total: 0 })
             readonly property bool open: transferBar.expanded[modelData] === true
             readonly property bool live: transferBar.active(item)
             objectName: "transfer-" + modelData
@@ -241,8 +244,9 @@ Item {
                 id: opGlyph
                 anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
-                text: Icons.actionGlyph(entry.item.op === "extract" || entry.item.op === "compress" ? "extract" : (entry.item.op === "move" ? "cut" : "copy"))
-                color: Util.alpha(Color.popups.text, 0.6)
+                text: Icons.actionGlyph(entry.item.op === "transcode" ? "transcode"
+                  : (entry.item.op === "extract" || entry.item.op === "compress" ? "extract" : (entry.item.op === "move" ? "cut" : "copy")))
+                color: Util.alpha(Commons.Color.popups.text, 0.6)
                 font.family: Style.font.family
                 font.pixelSize: Style.font.iconSmall
               }
@@ -255,7 +259,7 @@ Item {
                 anchors.rightMargin: Style.space(6)
                 anchors.verticalCenter: parent.verticalCenter
                 text: entry.item.label
-                color: Color.popups.text
+                color: Commons.Color.popups.text
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
                 elide: Text.ElideMiddle
@@ -272,7 +276,7 @@ Item {
                   anchors.verticalCenter: parent.verticalCenter
                   visible: entry.live
                   text: Math.round(transferBar.fraction(entry.item) * 100) + "%"
-                  color: Util.alpha(Color.popups.text, 0.55)
+                  color: Util.alpha(Commons.Color.popups.text, 0.55)
                   font.family: Style.font.family
                   font.pixelSize: Style.font.caption
                 }
@@ -281,7 +285,7 @@ Item {
                   textFormat: Text.PlainText
                   anchors.verticalCenter: parent.verticalCenter
                   text: Icons.actionGlyph(entry.open ? "chevronUp" : "chevronDown")
-                  color: Util.alpha(Color.popups.text, 0.5)
+                  color: Util.alpha(Commons.Color.popups.text, 0.5)
                   font.family: Style.font.family
                   font.pixelSize: Style.font.iconSmall
                 }
@@ -304,14 +308,14 @@ Item {
               width: parent.width
               height: Style.space(4)
               radius: height / 2
-              color: Util.alpha(Color.popups.text, 0.15)
+              color: Util.alpha(Commons.Color.popups.text, 0.15)
 
               Rectangle {
                 width: parent.width * transferBar.fraction(entry.item)
                 height: parent.height
                 radius: parent.radius
-                color: entry.item.state === "failed" ? Color.urgent
-                  : (entry.live ? Color.accent : Util.alpha(Color.accent, 0.45))
+                color: entry.item.state === "failed" ? Commons.Color.urgent
+                  : (entry.live ? Commons.Color.accent : Util.alpha(Commons.Color.accent, 0.45))
 
                 Behavior on width { NumberAnimation { duration: 120 } }
               }
@@ -321,7 +325,7 @@ Item {
               textFormat: Text.PlainText
               width: parent.width
               text: transferBar.statusLine(entry.item)
-              color: entry.item.state === "failed" ? Color.urgent : Util.alpha(Color.popups.text, 0.5)
+              color: entry.item.state === "failed" ? Commons.Color.urgent : Util.alpha(Commons.Color.popups.text, 0.5)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               elide: Text.ElideRight
@@ -345,7 +349,7 @@ Item {
                     textFormat: Text.PlainText
                     width: Style.space(58)
                     text: modelData.key
-                    color: Util.alpha(Color.popups.text, 0.45)
+                    color: Util.alpha(Commons.Color.popups.text, 0.45)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                   }
@@ -354,7 +358,7 @@ Item {
                     textFormat: Text.PlainText
                     width: parent.width - Style.space(64)
                     text: modelData.value
-                    color: Util.alpha(Color.popups.text, 0.8)
+                    color: Util.alpha(Commons.Color.popups.text, 0.8)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     elide: Text.ElideMiddle

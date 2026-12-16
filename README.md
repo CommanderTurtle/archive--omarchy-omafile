@@ -116,9 +116,11 @@ Zoom scales rows, icons and grid cells from 50 to 300 percent. Use the minus and
 
 ### Preview
 
-Press Space on a file to preview it without opening another app. Images are shown at up to 1024 px, made by your system's thumbnailer rather than decoded inside the shell, so a crafted image cannot weigh the desktop down; image previews follow the Previews and thumbnails setting. Text files such as `.yml`, `.json`, `.md` or scripts are shown as text, up to the first 256 KB. Arrow keys move to the next file while the preview stays open. Enter opens the file, and Space or Escape closes the preview. Preview is also in the right click menu.
+Press Space on a file to preview it without opening another app. By default the system thumbnailer prepares images outside the shell. Cached previews follow the Previews and thumbnails setting. Text files such as `.yml`, `.json`, `.md` or scripts are shown as text, up to the first 256 KB. Arrow keys move to the next file while the preview stays open. Enter opens the file, and Space or Escape closes the preview. Preview is also in the right click menu.
 
-Scroll over a picture to zoom in at the pointer, up to 8 times, and drag to move around. Double click, or press 0, to fit it again, and + and - zoom from the keyboard. The zoom stays as you arrow to the next picture, which starts centred. **Image preview size** in Settings, under Browsing, sets how sharp the preview is. **Automatic**, the default, matches the preview to your screen's real pixels: 1024 px on a 1080p screen, 2048 or 4096 px on a 4K one. Pick 4096 px or 7680 px to see more detail when you zoom in, up to native resolution for 8K pictures. A picture is never made bigger than it is. Previews above 1024 px take a few seconds the first time, about 4 seconds for an 8K picture, and are kept in Omafile's own cache so the next look is instant. While one is made the standard preview shows, so arrowing through a folder stays quick. They are made by your system's thumbnailer like every other preview; the original file is still never decoded inside the shell.
+Scroll to zoom around the pointer and drag to pan. Both stay in place when switching files. Double-click or press 0 to reset. Use + and - to zoom from the keyboard.
+
+**Image preview size** controls cached previews. Automatic matches the screen up to 4096 px; a smaller preview appears while a larger one is prepared. **Full-resolution image previews** instead decodes the original in the shell on demand without caching it. Leave this off for untrusted or very large images.
 
 Audio files (`.mp3`, `.flac`, `.ogg`, `.opus`, `.m4a`, `.aac`, `.wav`, `.wma`) start playing as soon as the preview opens, with the title, artist, album and cover art when the file has them. Arrow to the next file to hear it instead, which makes it quick to go through a folder of tracks or samples. K or P plays and pauses, Shift+Left and Shift+Right skip 5 seconds, and M mutes. Playback stops when the preview closes. The volume is kept while the window stays open. Playing audio needs Qt Multimedia, which Omarchy already installs alongside Kdenlive. Without it the preview says to install `qt6-multimedia`. The shell plays a copy of the song's audio that Omafile makes with `ffmpeg`, without cover art or tags, so a crafted song cannot reach the shell's media player; the cover comes from the thumbnailer instead.
 
@@ -132,43 +134,107 @@ To make an archive, select files or folders, right click and choose **Compress�
 
 For more control, install the Arch `7zip` package and enable **7-Zip archive tools** in Settings under Browsing. Right click a selection for **7z-ex** (extract), **7z-co** (compress) or **7z-vi** (view). View browses member names and metadata without extracting anything. Use **ripgrep** to find names below the current folder, Ctrl or Shift to select members, and **Copy out** or **Move out** to send them to a folder. Paste asks before adding clipboard files. Protected and multipart archives are read-only. Leave compression options at Default to use 7-Zip's own settings. While an archive is being written, the panel shows 7-Zip's percentage and names the file it is reading.
 
-**Extract here** and **Compress…** keep their standard behavior. The separate **7z-ex** action asks for the destination, password and CPU threads before it starts. Zero lets 7-Zip choose. For a recoverable warning, choose **Continue**, **Continue for all** (this job), or **Cancel**. Unreadable files are skipped, and so are links and special files met inside a folder being compressed: the archive holds the real files and the panel names what was left out.
+**Extract here** and **Compress…** keep their standard behavior. The separate **7z-ex** action asks for the destination, password and CPU threads before it starts. Zero lets 7-Zip choose. For a recoverable warning, choose **Continue**, **Continue for all** (this job), or **Cancel**. Links and special files met inside a folder being compressed are skipped: the archive holds the real files and the panel names what was left out. An unreadable file stops the job with an error and nothing is written. Zip passwords use AES-256 unless you untick **Use AES-256**.
 
-Extracting a whole `.tar.gz` opens both layers. In the viewer, **Copy out** keeps the selected TAR or ZIP member intact; **Open inside** or double-click browses it. The up arrow returns to the wrapper. **Move out** updates writable layers back to the original archive after delivery. Scratch files stay beside the archive or extraction destination.
+Extracting a whole `.tar.gz` opens both layers. In the viewer, **Copy out** keeps the selected TAR or ZIP member intact; **Open inside** or double-click browses it. The up arrow returns to the wrapper. **Move out** updates writable layers back to the original archive after delivery. Scratch files stay beside the archive or extraction destination. **Open inside** keeps its working copy in a private folder under `$XDG_RUNTIME_DIR`.
 
-Right click a picture or video, or several, and choose **Transcode…** to make a copy for sharing, with the same presets as Omarchy's `omarchy transcode`. Pictures become JPG, PNG, WebP, AVIF or JPEG XL at high (3160 px wide), medium (2160 px), low (1080 px) or their original size, turned the right way up and without their metadata, such as where a photo was taken. Videos become MP4 or GIF at 4K, 1080p, 720p or their original size, also without metadata. Original size keeps every pixel, except that a video's width and height are rounded down to even numbers, which MP4 needs. The copy is made next to each file as `name-size.format`, shows in the Transfers panel with a cancel button, and is selected when it is done. An existing file is never replaced: the copy gets a number. Unlike `omarchy transcode`, it does not replace your clipboard. WebP and AVIF are much smaller than JPG at the same quality and keep transparency, which JPG cannot; AVIF is the smallest but slower to make. JPEG XL is as small, is the best choice for keeping your own pictures, and is still not opened by every app or browser, so WebP is safer for sending. For a JPG, JPEG XL also offers **Lossless repack**: the picture is packed about 20 percent smaller with every pixel and its metadata kept, and `djxl` turns it back into a byte for byte copy of the original JPG. Lossless repack needs `cjxl` from libjxl, which Omarchy installs. Transcoding needs ImageMagick for pictures and `ffmpeg` for videos, which Omarchy installs.
+**Move out** and **Paste files** refuse an archive that changed since it was listed, and list it again. Cancelling after files were delivered keeps them and leaves the archive unchanged; the status bar says what happened. Changing an archive keeps its permissions, but not its owner, ACLs, extended attributes or hard links. Browsing stops at 100,000 members and extracting at 250,000, counting folders.
+
+Right click supported pictures or videos and choose **Transcode…**. Omafile opens the installed `omarchy-transcode` in one floating terminal. The native tool handles formats, output names, progress and cancellation. Selected files run one at a time.
 
 ### Sharing a file as a link
 
-Turn on **Settings > Linkoder** to add **link / safe / make** to a single file's menu. 
+Turn on **Settings > Linkoder** to add **link | safe | make** to the menu of a single file. Omafile encodes the file on this machine into the fragment of a URL, the part after `#`, then opens the URL.
 
-**Background:**
+The file's content is the link. Opening it gives the content to the viewer you configured: the browser fetches the viewer page, and its scripts read the fragment and can load other resources or make network requests. The link also stays in browser history and anything that syncs it. Do not use it for private files.
 
-Chromium Browsers can understand 1mil characters in the URL. These are made for sharing small (less than ~1mb) files, and/or pretty-viewing markdown.
-LnKr is a static link previewer, along with MkIt.
-They are repo-agnostic forks of p2r3's ha.mr (link compressor) and convert.to.it (file converter). Both are static github pages sites. 
+| Setting | What it does |
+| --- | --- |
+| Link URL | Viewer for link and safe, a deployment of [ln.kr](https://github.com/CommanderTurtle/ln.kr). Empty by default |
+| Make URL | Viewer for make, and the page image, video, PDF and audio links load the file from, a deployment of [mk.it](https://github.com/CommanderTurtle/mk.it). Empty by default |
+| Link codec | Text codec v1 to v4, v3 by default |
+| Open links with | System default (`gio open`), an installed app, or a custom command. The URL is the last argument |
 
-Your own fork's LnKr can be made aware of MkIt's baseURL if choosing to self-host.
-They can be put on any subdomain or site of your own.
+Both URLs take `https://`, or `http://` only for `localhost`, `127.0.0.0/8` and `::1`. Nothing checks what a viewer serves. ln.kr and mk.it are forks of p2r3's [ha.mr](https://github.com/p2r3/ha.mr) and [convert.to.it](https://github.com/p2r3/convert), and can be hosted on GitHub Pages or any static host.
 
-You can host them yourself (fork both github project pages for [link](https://github.com/CommanderTurtle/ln.kr) & [make](https://github.com/CommanderTurtle/mk.it) and turn pages on).
-Or, use the repositories' static pages, both github project page URLs remain completely static with no network-activity.
+| File | link | safe | make |
+| --- | --- | --- | --- |
+| Markdown | Rendered | Plain text | Make share link |
+| HTML, JavaScript | Rendered and run | Plain text | Make share link |
+| Other text and code | `.txt` and files without an extension as plain text, the rest in a Markdown code block | Plain text | Make share link |
+| Image, video | A viewer script that loads the file from the Make URL | The viewer script as plain text, the file is not shown | Make share link |
+| PDF, audio | A viewer that loads the file from the Make URL | Same as link | Make share link |
+| Archive | Its files combined into one rendered Markdown page | That page as plain text | That page as a Make share link |
 
-Even though these remain static html pages with no backend, entirely reliant on js, URLs may be cached by your browser, so just note that these only exist as a framework effectively designed for sharing non-private files with friends (essentially, they're no different than if you shared your friend base64 for a document). Therefore, it's important to note that whatever remains in history as a URL effectively is the raw bytes for a file, so be careful, as anything encoded carries these bytes in plaintext, and as such it's not meant for private documents.
+| Action | Result |
+| --- | --- |
+| Click link, safe or make | Encode the file and open the link |
+| Shift+click | Copy only the fragment |
+| Up or Down to the row, Left or Right to pick a mode, then Enter | Open the picked mode. With nothing picked, the first Enter, Left or Right only picks safe |
+| Shift+Enter | Copy only the fragment of the picked mode |
 
-Checked sha-hashes for the example configurations were last verified at 0a814e8 + 28842c9. BaseURLs are left intentionally not configured by default when enabling this feature.
+| Limit | What happens |
+| --- | --- |
+| Files over 4 MB | Refused before encoding |
+| 15 seconds per encoding run | The run is stopped. A v1 to v3 link is encoded again with v4 and the status bar says so. With v4 it fails with "Encoding took longer than 15 seconds" |
+| Links over 1,000,000 bytes | Encoded again as v3 base64, or as a Make share link for files that are not images, videos, PDFs or audio, and the status bar says so. Still too long, it fails with "Encoded link exceeds 1,000,000 bytes" |
+| Links over 120,000 bytes | Copied in full instead of opened, and the status bar says so. Linux limits one program argument to 131,072 bytes |
+| Two encodes at a time | A third waits up to 15 seconds for a free worker |
 
-**How it works:**
+Copied links and fragments are marked sensitive with `wl-copy --sensitive` when the installed `wl-copy` supports it, so clipboard history that honours the hint skips them.
 
-Encoding runs locally any js runtime such as Bun or Node.js 18+. **Open links with** defaults to the system handler. Choose an installed application by name or desktop ID, or select **Custom command** for an executable and optional flags. The encoding framework passed as an argument. This setting only affects Linkoder. The source freely remains copyleft in this repository. Take a look at the upstream project's source-code [here](https://github.com/CommanderTurtle/linkoder).
+Encoding needs Bun or Node.js; the encoder targets Node.js 18. Omafile runs the first it finds:
 
-**How to use:**
+| Order | Runtime |
+| --- | --- |
+| 1 | `bun`, then `node`, in `/usr/bin`, `/bin` or `/usr/local/bin`: root owned, not a link, not writable by group or others |
+| 2 | The first `bun` or `node` on your `PATH`, run as that path so version manager shims such as mise work. Every folder on the way and every link target must belong to you or root and not be writable by group or others |
 
-Shift-click copies just the URL fragment. From the keyboard, choose a mode with Left or Right and press Enter or Shift+Enter.
+The encoder runs in its own session with your permissions. It stops when Omafile's helper stops or the job is cancelled, after 15 seconds, or after 60 seconds of CPU time. It may use at most 512 MB of memory, so an archive that expands past that, whatever sizes it lists, fails with a message instead of filling your memory.
 
-Click `link` to attempt to open a rich viewer in the browser. `safe` opens an iframe with no network action, unlike the former which also tries to Preview html files. The last option, `make`, will attempt to open a base64+deflated share link with the file, keeping it in as little bytes as possible.
+**What ships**
 
-A link over 120,000 bytes is copied in full instead of opened, due to limitations of the linux kernel for piping to argv with over 125k bytes. So, rather than failing, a share hash-code will be copied to clipboard for manual entry. Likewise, for over 1m character links (1MB post-encoding), a timer explicitly prints the non-disruptive failure.
+| File | What it is |
+| --- | --- |
+| `bin/linkoding/worker.cjs` | `dist/worker.cjs` of [CommanderTurtle/linkoder](https://github.com/CommanderTurtle/linkoder) at `768ae3ba4` |
+| `bin/linkoding/7zz.wasm` | 7-Zip 26.06 for WebAssembly: linkoder's committed `wasm/pkg/7zz.wasm` at `768ae3ba4`. Only archives use it |
+| `bin/linkoding/License.txt`, `bin/linkoding/unRarLicense.txt` | 7-Zip's licence and the unRAR licence, from linkoder's `wasm/pkg` at `768ae3ba4` |
+| `bin/linkoding/LICENSE` | The encoder's MIT licence, then the full licence of every third-party package in `worker.cjs` |
+
+`tests/tst_linkoder_build.sh` clones linkoder at `768ae3ba4`, runs `bun install --frozen-lockfile` and `bun build.mjs`, and checks:
+
+| File | Check |
+| --- | --- |
+| `worker.cjs` | Rebuilt from source, byte for byte the committed file |
+| `7zz.wasm` | Byte for byte upstream's committed `wasm/pkg/7zz.wasm`. Not rebuilt: `build.mjs` copies it. Upstream's `wasm/VERSION` and `wasm/build.sh` record how it was built: the 7-Zip 26.06 source tarball with sha256 `a4e374c8f864f51df48c2cfd0e1413ec3b2ea030deae852d6a655402ebb61ac4`, and Emscripten 4.0.10 |
+| `License.txt`, `unRarLicense.txt` | Byte for byte upstream's |
+
+It needs `bun` and network access. `test.yml` runs it on every push. Expected hashes:
+
+```text
+5cc7a0e14c3da529749443ee663f208565aaa26396d5a1f702565dba9b389a52  bin/linkoding/worker.cjs
+423e448df9da108db4807d443a729752651667e06477392fa16545b5277f7caa  bin/linkoding/7zz.wasm
+```
+
+**Licences**
+
+Omafile is MIT. linkoder is AGPL-3.0, and its README lets the `dist/` it publishes be relicensed under an open licence such as MIT when the source is named. `bin/linkoding/LICENSE` is that MIT licence. Source: [linkoder](https://github.com/CommanderTurtle/linkoder), [ln.kr](https://github.com/CommanderTurtle/ln.kr), [mk.it](https://github.com/CommanderTurtle/mk.it).
+
+| Bundled | Licence | Notice |
+| --- | --- | --- |
+| `7zz.wasm` and its loader, 7-Zip 26.06 | LGPL-2.1-or-later with the unRAR restriction | 7-Zip Copyright (C) 1999-2026 Igor Pavlov; all copyrights to the original unRAR code are owned by Alexander Roshal. Full terms in `License.txt` and `unRarLicense.txt` |
+| [ha.mr](https://github.com/p2r3/ha.mr), the output alphabet of the v1 to v4 codecs | MIT | Copyright (c) 2026 p2r3 |
+| `pako` 3.0.3, `pako` 2.2.0 vendored in ln.kr, `pako` 1.0.11 inside jszip | MIT and Zlib | Copyright (C) 2014-2017 by Vitaly Puzrin and Andrei Tuputcyn; (C) 1995-2013 Jean-loup Gailly and Mark Adler |
+| `jszip` 3.10.2 | MIT or GPL-3.0-or-later, used under MIT | Copyright (c) 2009-2016 Stuart Knightley, David Duponchel, Franz Buchinger, António Afonso |
+| `mime` 4.1.2 | MIT | Copyright (c) 2023 Robert Kieffer |
+| `nanotar` 0.3.0 | MIT | Copyright (c) Pooya Parsa |
+| `lie` 3.3.0, `immediate` 3.0.6, `setimmediate` 1.0.5 | MIT | Copyright (c) 2014-2018 Calvin Metcalf, Jordan Harband; Copyright (c) 2012 Barnesandnoble.com, llc, Donavon West, Domenic Denicola, Brian Cavalier |
+| `readable-stream` 2.3.8, `string_decoder` 1.1.1, `core-util-is` 1.0.3 | MIT | Copyright Node.js contributors; Copyright Joyent, Inc. and other Node contributors |
+| `inherits` 2.0.4 | ISC | Copyright (c) Isaac Z. Schlueter |
+| `safe-buffer` 5.1.2, `util-deprecate` 1.0.2, `process-nextick-args` 2.0.1, `isarray` 1.0.0 | MIT | Copyright (c) Feross Aboukhadijeh; Copyright (c) 2014 Nathan Rajlich; Copyright (c) 2015 Calvin Metcalf; Copyright (c) 2013 Julian Gruber |
+| `esbuild` 0.28.2, its module helpers | MIT | Copyright (c) 2020 Evan Wallace |
+
+The full licence texts are in `bin/linkoding/LICENSE`.
 
 ### Editing text
 
@@ -180,9 +246,9 @@ Right click a text file and choose **Edit**, or press Ctrl+E, to edit it inside 
 * Ctrl+F finds text. Enter or F3 goes to the next match and Shift+Enter or Shift+F3 to the previous one. A search in lower case ignores case.
 * Alt+Z, or the Wrap button, turns line wrapping on and off. PageUp and PageDown move a screen at a time.
 * Escape, Ctrl+W or the close button closes the editor.
-* **Auto save**, in the editor's header or under Settings, Browsing, saves a second after you stop typing and when the editor or its window closes. It is off by default, because apps that reload their config when it is saved, such as Hyprland, would apply each half typed change. If the file changed on disk, or a save fails, auto save pauses until you save by hand, so it never overwrites another app's changes.
+* **Auto save**, in the editor's header or under Settings, Browsing, saves a second after you stop typing and when the editor or its window closes. It is off by default, because apps that reload their config when it is saved, such as Hyprland, would apply each half typed change. If the file changed on disk, or a save fails, auto save pauses until you save by hand, so it never overwrites another app's changes. If the save made as the window closes fails, a desktop notification says your last changes were not saved.
 
-The file is saved exactly as you typed it, as UTF-8, keeping its Windows or Unix line endings and its byte order mark. Saving writes a new copy and swaps it in, so a crash halfway never leaves half a file, and the file keeps its permissions. A file with other hard links is written in place instead, so every name sees the change. If the file changed on disk since you opened it, saving asks whether to overwrite it or load the new version. Opening a link edits the file it points to. Files that are not UTF-8 text, that are bigger than 1 MB, that have a line over 20,000 characters, such as minified code, or that have stray carriage returns are not opened, because editing them inside the shell would be slow or would change them. Files you cannot write open read only. Omafile asks before it closes the editor with unsaved changes. Closing the window from Hyprland, or toggling the popup away with its key, closes it without asking: with auto save on, your changes are saved first, and with it off they are lost.
+The file is saved exactly as you typed it, as UTF-8, keeping its Windows or Unix line endings and its byte order mark. Saving writes a new copy and swaps it in, so a crash halfway never leaves half a file, and the file keeps its permissions. A file with other hard links, a file you do not own, or a file in a folder you cannot write to is written in place instead, so every name sees the change. Omafile reserves the space first, so a full disk leaves the old file as it was. If the file changed on disk since you opened it, saving asks whether to overwrite it or load the new version. Opening a link edits the file it points to. Files that are not UTF-8 text, that are bigger than 1 MB, that have a line over 20,000 characters, such as minified code, or that have stray carriage returns are not opened, because editing them inside the shell would be slow or would change them. Files you cannot write open read only. Omafile asks before it closes the editor with unsaved changes. Closing the window from Hyprland, or toggling the popup away with its key, closes it without asking: with auto save on, your changes are saved first, and with it off they are lost.
 
 ### Finding duplicates
 
@@ -206,7 +272,16 @@ Videos, PDFs, office documents and other files get a thumbnail from the thumbnai
 
 ### Properties
 
-`Ctrl+I` opens a dialog with two tabs. General shows the type, the application that opens the file, location, size and size on disk, and the modified, accessed and changed times. **Opens with** changes the default application for that file type, the same one double click uses. Security shows the owner and group, and a read, write and execute grid for owner, group and others. The grid is editable when you own the file, and folders can apply a change to everything inside. The group can be set to any group you belong to. Any other owner or group asks for authentication through polkit and changes the item itself, not what is inside a folder.
+`Ctrl+I` opens a dialog with two tabs. General shows the type, the application that opens the file, location, size and size on disk, and the modified, accessed and changed times. **Opens with** changes the default application for that file type, the same one double click uses. Security shows the owner and group, and a read, write and execute grid for owner, group and others. The grid is editable when you own the file, and folders can apply a change to everything inside. The group can be set to any group you belong to. Any other owner or group asks for authentication through polkit and changes the item itself, not what is inside a folder. Every change goes to the item Properties opened, and is refused if the file was replaced or its permissions changed since. The dialog stays on that item until the change is done.
+
+| Case | What happens |
+|---|---|
+| A link | Shows its own details. Nothing can be changed; open its target instead |
+| Inherit from a link | Refused; enter the path it points to |
+| Apply to enclosed items | Permission changes skip links. Owner and group changes change a link itself, never what it points to. Setuid is never added inside, and setgid and sticky are added to folders only |
+| A folder inside that cannot be opened | What is in it is left as it was, and the folder is named after the change |
+| A change that stops part way | Says where it stopped and how many items were already changed |
+| A folder in the path others can change | Named in red, and changes that need authentication are not offered |
 
 ### The sidebar
 
@@ -220,9 +295,11 @@ Right click places, bookmarks and network entries for a menu: open here or in an
 
 Recent lists the files you opened most recently, newest first, from the same history the rest of the desktop uses. Opening one goes straight to the file. There is no folder above it, so leave by picking a place or a bookmark.
 
+**Remove from Recent** forgets the selected items. **Clear Recent** removes every local file and folder from that shared history, `~/.local/share/recently-used.xbel` (or under `$XDG_DATA_HOME`), and clears Omafile's recent folders. Entries that are not local files stay. The files themselves are never touched.
+
 Unmounted partitions are listed greyed out, and clicking one mounts it through udisks and opens it. Right click a drive to open it, mount, unmount, eject or hide it. System mounts such as `/boot` can't be unmounted from here. Hover a drive and click the eye to hide it. Hidden drives come back from Settings.
 
-Locked LUKS encrypted partitions are listed with a lock, under their LUKS label or their size, such as 2 TB Encrypted. Click one, or right click it and choose Unlock, to type its passphrase. Omafile unlocks it through udisks, mounts it and opens it. The passphrase is never stored. An internal drive can also ask for your user password, the same as mounting one does. Unmounting or ejecting an unlocked drive locks it again.
+Locked LUKS encrypted partitions are listed with a lock, under their LUKS label or their size, such as 2 TB Encrypted. Click one, or right click it and choose Unlock, to type its passphrase. Omafile unlocks it through udisks, mounts it and opens it. The passphrase is never stored. An internal drive can also ask for your user password, the same as mounting one does. Unmounting or ejecting an unlocked drive locks it again. If udisks takes longer than Omafile waits, Omafile checks the drive: when the unmount went through it still locks and powers off the drive, and otherwise the status bar says udisks may still finish, so check the drive again.
 
 ### Network drives
 
@@ -281,7 +358,7 @@ An app can open the chooser while you are typing somewhere else, so it ignores k
 
 It works through the desktop portal, the same route every app uses to ask for a file. Omafile registers a small D-Bus service in your home directory and tells the portal to send file chooser requests to it. Other portals, such as screen sharing, are left alone.
 
-The portal only reads its list of backends from `/usr/share/xdg-desktop-portal/portals`, so enabling asks for your password once to install one file there, `omafile.portal`. Nothing else outside your home directory changes.
+The portal only reads its list of backends from `/usr/share/xdg-desktop-portal/portals`, so enabling asks for your password once to install one file there, `omafile.portal`. Nothing else outside your home directory changes. If you cancel the password prompt, nothing is turned on.
 
 Turning it off sends file chooser requests back to the GTK portal. The file in `/usr/share` stays behind. It does nothing on its own, and you can remove it with `sudo rm /usr/share/xdg-desktop-portal/portals/omafile.portal`.
 
@@ -308,6 +385,8 @@ Drag files onto a folder, a sidebar place or the pane background to transfer the
 ### Copying over something that exists
 
 Omafile asks what to do. Choose with the mouse, or with the keys under [Keyboard](#when-a-file-already-exists). The question appears in the window that started the copy, waits until any dialog you have open is closed, and ignores keys for the first moment so a keystroke meant for something else cannot answer it. Undo after a copy or move acts on exactly what was made, so undoing a Keep both copy removes the new copy and leaves the original alone.
+
+A move to another drive copies each file, then removes the original only if it is still the file that was copied. A file changed or added during the move, and another drive mounted inside a folder, stay where they were and are listed in the Transfers panel. Cancelling a transfer keeps what was already done, and undo covers it.
 
 ## Keyboard
 
@@ -374,9 +453,9 @@ The context menu is a real focus target: arrows move through it, Enter or Space 
 | `Ctrl+I` / `Alt+Enter` | Properties |
 | `Ctrl+D` | Bookmark this folder |
 
-Inside the trash, a bar above the files shows how many items it holds and has an **Empty trash** button, which asks before deleting everything for good. The right click menu there offers **Restore**, which puts items back where they came from, and **Delete permanently** in place of Move to trash.
+Inside the trash, a bar above the files shows how many items it holds and has an **Empty trash** button, which asks before deleting everything for good. The right click menu there offers **Restore**, which puts items back where they came from, and **Delete permanently** in place of Move to trash. Restore takes items from the trash folder you are looking at. Delete permanently and Empty trash never reach into another drive mounted inside a folder. Anything they cannot remove stays, and the status bar says what.
 
-Undo covers trash, rename, move, copy and new file or folder. Undoing a trash puts the items back where they were, and undoing a copy trashes what the copy created.
+Undo covers trash, rename, move, copy and new file or folder. Undoing a trash puts the items back where they were, from the trash they went to, and undoing a copy trashes what the copy created. The status bar says when part of a step could not be undone, and that part stays on the undo list. A step that could not be undone at all stays where it was.
 
 ### Panes and tabs
 
@@ -456,7 +535,7 @@ Typing an ordinary character opens the search box with that character already ty
 | `M` / `R` | Merge or replace, when the name is a folder on both sides |
 | `Escape` | Skip this one, or cancel the job when asked about folders |
 
-The first time a folder lands on a folder of the same name, Omafile asks once for the whole job. **Merge** adds to the existing folder and asks about any file that clashes. A move takes merged items out of the source, and leaves anything you skip where it was. **Replace** deletes the existing folder first, after asking again. **For all** never replaces a folder with a file without asking.
+The first time a folder lands on a folder of the same name, Omafile asks once for the whole job. **Merge** adds to the existing folder, keeps its permissions and times, and asks about any file that clashes. A move takes merged items out of the source, and leaves anything you skip where it was. **Replace** deletes the existing folder first, after asking again, and stops at another drive mounted inside it. **For all** chosen on a file never replaces a folder: each folder is asked about. Chosen on a folder, it replaces later folders too. If what is at the destination changes while Omafile asks, it asks again.
 
 Escape skips the file.
 
@@ -486,17 +565,19 @@ Configure these keys through the Omarchy bar widget settings:
 | `rememberFolderViews` | Open each folder in the view last picked there, and other folders in `defaultView` |
 | `editorAutoSave` | The text editor saves a second after you stop typing and when it closes. Off by default |
 | `extractOnOpen` | Double click and Enter extract archives instead of opening them. Off by default |
+| `sevenZipEnabled` | Show the optional 7-Zip archive tools. Off by default |
 | `terminal` | Terminal command to open in the current directory |
 | `editorChoice` | Open in editor: empty to ask the first time, `omarchy` for Omarchy's default, `omafile` for Omafile's own editor, `own` for `editor` |
 | `editor` | Editor command, used when `editorChoice` is `own` |
 | `lnkrEnabled` / `lnkrVariant` | Show Linkoder for individual files (off by default); choose codec v1 through v4 (default v3) |
-| `lnkrLinkBase` / `lnkrMakeBase` | Link and Make viewer bases. Empty until you set one, so nothing links out on its own. A trailing slash is optional |
+| `lnkrLinkBase` / `lnkrMakeBase` | Link and Make viewer bases. Empty until you set one, so nothing links out on its own. `https://`, or `http://` only for `localhost`, `127.0.0.0/8` and `::1`. A trailing slash is optional |
 | `lnkrLauncher` / `lnkrLauncherCommand` | Empty uses the system default; select an installed desktop app or a custom command in Settings > Linkoder |
 | `agent` | Command Open ... here runs in a terminal. Empty for your Omarchy default agent, then Claude Code |
 | `showTransferBadge` | Show a progress ring on the bar icon while a transfer runs |
 | `showDrives` | Show the Drives section in the sidebar |
 | `thumbnails` | Show image previews and thumbnails |
 | `previewSize` | Space preview size: `auto` (the default, matches your screen), `1024`, `2048`, `4096` or `7680` |
+| `fullResPreview` | Decode the original image on demand instead of a cached preview (default `false`) |
 | `glyph` | Custom icon for the bar widget |
 | `mode` | `files` for the file manager icon, `trash` for a trash can |
 | `trashConfirm` | Ask before a right click empties the trash |
@@ -570,6 +651,5 @@ Questions, ideas, or want to show off your setup? Join the [xyzlab.dev Discord](
 ## License
 
 MIT, Copyright (c) 2026 chr0nzz
-
 
 </details>

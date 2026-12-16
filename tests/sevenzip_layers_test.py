@@ -30,6 +30,12 @@ class ArchiveLayers(unittest.TestCase):
         self.exe = os.environ.get("SEVENZIP") or shutil.which("7z")
         self.notices = []
         self.answer = True
+        runtime = tempfile.TemporaryDirectory()
+        self.addCleanup(runtime.cleanup)
+        self.runtime = Path(runtime.name)
+        environ = patch.dict(os.environ, {"XDG_RUNTIME_DIR": runtime.name})
+        environ.start()
+        self.addCleanup(environ.stop)
 
     def request(self, action, **fields):
         def deliver(paths, dest):
@@ -39,8 +45,14 @@ class ArchiveLayers(unittest.TestCase):
         def confirm(message):
             self.notices.append(message)
             return self.answer
+        if action == "move" and "identity" not in fields:
+            fields["identity"] = self.listed(fields.get("nested", ""))
         return z.process(self.exe, dict(action=action, path=str(self.archive), dest=str(self.dest), **fields),
                          threading.Event(), None, deliver, confirm)
+
+    def listed(self, nested=""):
+        return z.process(self.exe, dict(action="list", path=str(self.archive), nested=nested),
+                         threading.Event(), None, None)["identity"]
 
     def bundle(self, link=False):
         buf = io.BytesIO()
@@ -161,7 +173,10 @@ class ArchiveLayers(unittest.TestCase):
             result = self.request("list", nested=inside, folder="tree")
             self.assertIn("tree/one", [row["path"] for row in result["rows"]])
             self.assertEqual(self.archive.read_bytes(), before)
-            self.assertTrue(any(self.base.glob(".omafile-inside-*")))
+            self.assertFalse(any(self.base.glob(".omafile-*")))
+            private = self.runtime / "omafile-archives"
+            self.assertEqual(0o700, private.stat().st_mode & 0o777)
+            self.assertEqual(1, len(list(private.glob(".omafile-inside-*"))))
             self.assertTrue(self.request("move", nested=inside, members=["tree/one"], folder="tree")["rewritten"])
             self.assertEqual((self.dest / "one").read_bytes(), b"one")
             with tarfile.open(self.archive, "r:gz") as tar:
@@ -170,6 +185,71 @@ class ArchiveLayers(unittest.TestCase):
         finally:
             self.request("closeInside", nested=inside)
         self.assertFalse(list(self.base.glob(".omafile-*")))
+        self.assertFalse(list(private.iterdir()))
+
+    def test_cancelling_a_nested_move_after_delivery_reports_what_happened(self):
+        self.bundle()
+        before = self.archive.read_bytes()
+        inside = self.request("openInside", member="bundle.tar")["nested"]
+        event = threading.Event()
+        def deliver(paths, dest):
+            for path in paths:
+                shutil.move(str(path), dest)
+            event.set()
+            return {}
+        try:
+            result = z.process(self.exe, dict(action="move", path=str(self.archive), dest=str(self.dest), nested=inside,
+                                              members=["tree/one"], folder="tree", identity=self.listed(inside)),
+                               event, None, deliver, lambda m: True)
+        finally:
+            self.request("closeInside", nested=inside)
+        self.assertTrue(result["sourceRetained"])
+        self.assertEqual(["Archive left unchanged: Cancelled"], result["warnings"])
+        self.assertEqual((self.dest / "one").read_bytes(), b"one")
+        self.assertEqual(self.archive.read_bytes(), before)
+        self.assertFalse(list(self.base.glob(".omafile-*")))
+
+    def test_a_nested_move_needs_the_identity_of_the_archive_it_listed(self):
+        self.bundle()
+        before = self.archive.read_bytes()
+        inside = self.request("openInside", member="bundle.tar")["nested"]
+        try:
+            listed = self.listed(inside)
+            info = self.archive.stat()
+            self.assertEqual(str(info.st_ino), listed["ino"])
+            self.assertEqual(str(info.st_mtime_ns), listed["mtimeNs"])
+            with self.assertRaisesRegex(z.ArchiveStale, "changed since it was listed"):
+                self.request("move", nested=inside, members=["tree/one"], folder="tree", identity=dict(listed, ino="1"))
+        finally:
+            self.request("closeInside", nested=inside)
+        self.assertEqual(self.archive.read_bytes(), before)
+        self.assertEqual([], os.listdir(self.dest))
+
+    def test_open_inside_refuses_a_shared_runtime_folder(self):
+        self.bundle()
+        self.runtime.chmod(0o755)
+        with self.assertRaisesRegex(z.ArchiveError, "private runtime folder"):
+            self.request("openInside", member="bundle.tar")
+        self.assertFalse(any(self.base.glob(".omafile-*")))
+        self.assertFalse((self.runtime / "omafile-archives").exists())
+
+    def test_open_inside_refuses_a_member_larger_than_the_runtime_folder_can_take(self):
+        self.bundle()
+        with patch.object(z, "staging_budget", return_value=1000):
+            with self.assertRaisesRegex(z.ArchiveError, "Too large to open inside"):
+                self.request("openInside", member="bundle.tar")
+        private = self.runtime / "omafile-archives"
+        self.assertEqual([], list(private.iterdir()))
+
+    def test_unpacking_a_member_stops_at_the_budget_and_leaves_nothing(self):
+        self.archive = self.base / "flood.tar.gz"
+        self.archive.write_bytes(gzip.compress(b"\0" * (4 << 20)))
+        _, rows, *_ = z.read_index(self.exe, self.archive, threading.Event(), "", True, None, None)
+        rows["flood.tar"]["size"] = None
+        target = self.base / "stage" / "flood.tar"
+        with self.assertRaisesRegex(z.ArchiveError, "Too large to open inside"):
+            z.unpack_one(self.exe, self.archive, rows, "flood.tar", target, threading.Event(), "-mmt=on", "", 1 << 20)
+        self.assertEqual([], os.listdir(self.base / "stage"))
 
     def test_zip_of_7z_browser_copy_and_move(self):
         item = self.base / "song"
@@ -233,8 +313,10 @@ class ArchiveLayers(unittest.TestCase):
         inside = self.request("openInside", member="bundle.tar")["nested"]
         try:
             with patch("sevenzip_layers.replace_layer", side_effect=OSError("disk full")):
-                with self.assertRaisesRegex(z.ArchiveError, "original archive not replaced"):
-                    self.request("move", nested=inside, members=["tree/one"], folder="tree")
+                result = self.request("move", nested=inside, members=["tree/one"], folder="tree")
+            self.assertTrue(result["sourceRetained"])
+            self.assertEqual(["Archive left unchanged: disk full"], result["warnings"])
+            self.assertNotIn("rewritten", result)
             self.assertEqual((self.dest / "one").read_bytes(), b"one")
             self.assertEqual(self.archive.read_bytes(), before)
         finally:

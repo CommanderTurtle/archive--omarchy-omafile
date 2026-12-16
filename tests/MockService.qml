@@ -10,18 +10,6 @@ QtObject {
   property var clipboard: ({ mode: "", paths: [] })
   property var cutPaths: ({})
   property var transfers: []
-  readonly property var runningTransferIds: transfers.filter(function (t) { return t.state === "running" || t.state === "paused" }).map(function (t) { return t.id })
-  function directoryTransferring(path, realPath) {
-    return transfers.some(function (t) {
-      if (t.state !== "running" && t.state !== "paused") return false
-      var dirs = [t.dest].concat(t.op === "move" ? (t.sourceDirs || [t.from]) : [])
-      return dirs.some(function (dir) {
-        return dir && [path, realPath].some(function (p) {
-          return p && (Model.normalizePath(dir) === Model.normalizePath(p) || Model.isAncestor(dir, p))
-        })
-      })
-    })
-  }
   readonly property int activeTransfers: transfers.filter(function (t) { return t.state === "running" || t.state === "paused" }).length
   readonly property int finishedTransfers: transfers.length - activeTransfers
   readonly property real transferFraction: 0.5
@@ -31,6 +19,17 @@ QtObject {
     transfers = transfers.filter(function (t) { return t.state === "running" || t.state === "paused" })
   }
   function clearTransfer(id) { record("clearTransfer", [id]); transfers = transfers.filter(function (t) { return t.id !== id }) }
+  property var duResult: ({ bytes: 4096, files: 1, dirs: 0 })
+
+  property bool holdUsage: false
+  function diskUsage(path, onUpdate, onDone) {
+    record("du", [path])
+    if (holdUsage) return 41
+    if (onUpdate) onUpdate(duResult)
+    if (onDone) onDone({})
+    return 0
+  }
+
   function cancelTransfer(id) { record("cancelTransfer", [id]) }
   property string helperError: ""
   property string windowMode: "window"
@@ -78,64 +77,170 @@ QtObject {
   }
   function forgetRecent(paths, onDone, onError) {
     record("forgetRecent", [paths])
-    recentItems = paths === null ? [] : recentItems.filter(row => paths.indexOf(row[6]) < 0)
+    var kept = paths === null ? [] : recentItems.filter(row => paths.indexOf(row[6]) < 0)
+    var removed = recentItems.length - kept.length
+    recentItems = kept
     recentHistoryChanged()
-    onDone({})
+    onDone({ removed: removed })
   }
+  function request(data, handlers) { record("request", [data]); return 0 }
   property var watchCallback: null
   function watchDirectory(path, onChanged) { watchCallback = onChanged; return 3 }
   function unwatch() {}
-  function cancel() {}
+  function cancel(id) { record("cancel", [id]) }
+  property var textFiles: ({})
+  property var writeResult: null
+  function readText(path, onDone, onError) {
+    record("readText", [path])
+    var file = textFiles[path]
+    Qt.callLater(function () {
+      if (!file) { if (onError) onError({ code: "EBINARY", message: "this is not a text file" }); return }
+      onDone({ t: "text", text: file.text, path: path, crlf: file.crlf === true, bom: file.bom === true,
+        writable: file.writable !== false, ino: "1", dev: "2", mtimeNs: "3", size: file.text.length })
+    })
+    return 0
+  }
+  function writeText(path, text, expect, force, crlf, bom, onDone, onError) {
+    record("writeText", [path, text, expect, force, crlf, bom])
+    Qt.callLater(function () {
+      if (mock.writeResult && mock.writeResult.code && !force) { if (onError) onError(mock.writeResult); return }
+      if (onDone) onDone({ path: path, ino: "1", dev: "2", mtimeNs: "9", size: text.length })
+    })
+    return 0
+  }
+  function reportUnsavedEdit(name, m) { record("reportUnsavedEdit", [name, m ? m.code : ""]) }
+  property var duplicateResult: null
+  function findDuplicates(root, path, hidden, onProgress, onDone, onError) {
+    record("findDuplicates", [root, path, hidden])
+    if (duplicateResult && duplicateResult.pending) return 77
+    Qt.callLater(function () {
+      onProgress({ phase: "looking", files: 10, current: root, done: 0, total: 0 })
+      if (mock.duplicateResult && mock.duplicateResult.error) onError(mock.duplicateResult.error)
+      else onDone(mock.duplicateResult || { groups: [], scanned: 10 })
+    })
+    return 77
+  }
   function noteRecent() {}
   function trashFilesPath() { return "/tmp/.trash" }
+  property string gvfsRoot: ""
+  function isGvfsPath(p) { return gvfsRoot !== "" && String(p).indexOf(gvfsRoot + "/") === 0 }
   function driveHidden() { return false }
   function networkMounts() { return drives.filter(function (d) { return d.network === true }) }
   property var statItems: ({})
   property var devices: ({})
   property int pinCount: 0
-  function statPaths(paths, cb, pin) {
+  property bool holdPinnedStats: false
+  property bool holdPlainStats: false
+  property bool pinRefused: false
+  property var heldStats: []
+  function statPaths(paths, cb, pin, onError) {
     record("statPaths", [paths])
     var items = paths.map(function (p) {
       var item = mock.statItems[p] || { error: "ENOENT" }
       var out = { path: p, dev: mock.devices[p] !== undefined ? mock.devices[p] : 1 }
       for (var k in item) out[k] = item[k]
-      if (pin === true && !out.error) out.pin = "pin:" + p + ":" + (++mock.pinCount)
+      if (pin === true && !out.error && !mock.pinRefused) out.pin = "pin:" + p + ":" + (++mock.pinCount)
       return out
     })
+    if ((pin === true && holdPinnedStats) || (pin !== true && holdPlainStats)) {
+      var next = heldStats.slice()
+      next.push(function () { if (cb) cb(items) })
+      heldStats = next
+      return
+    }
     if (cb) cb(items)
   }
+  function releaseHeldStat(index) {
+    var run = heldStats[index]
+    if (run) run()
+  }
   function unpin(token) { record("unpin", [token]) }
+  property var guardFolders: ({})
+  property bool holdGuards: false
+  property var heldGuards: []
+  function folderGuard(path, onResult, onError) {
+    record("folderGuard", [path])
+    var reply = { folder: guardFolders[path] !== undefined ? guardFolders[path] : null }
+    if (holdGuards) {
+      var next = heldGuards.slice()
+      next.push(function () { if (onResult) onResult(reply) })
+      heldGuards = next
+      return
+    }
+    if (onResult) onResult(reply)
+  }
   property var identityInfo: ({ uid: 1000, user: "me", groups: ["me", "wheel"], root: false,
     allUsers: ["daemon", "me", "root"], allGroups: ["me", "nogroup", "users", "wheel"] })
   function identity(cb) { record("identity", []); if (cb) cb(identityInfo) }
-  function openerFor(path, cb) { record("openerFor", [path]); if (cb) cb({ mime: "text/yaml", handler: "" }) }
+  property bool holdOpeners: false
+  property var heldOpeners: []
+  property var openerMimes: ({})
+  function openerFor(path, cb) {
+    record("openerFor", [path])
+    var reply = { mime: mock.openerMimes[path] || "text/yaml", handler: "" }
+    if (holdOpeners) {
+      var next = heldOpeners.slice()
+      next.push(function () { if (cb) cb(reply) })
+      heldOpeners = next
+      return
+    }
+    if (cb) cb(reply)
+  }
   function setOpener(mime, handler, onDone, onError) { record("setOpener", [mime, handler]); if (onDone) onDone({}) }
   property var modeResult: ({})
-  function changeMode(path, setBits, clearBits, recursive, onDone, onError) {
+  property var modeHolds: []
+  property bool holdChanges: false
+  property var heldChanges: []
+  function holdChange(onDone, onError) {
+    var next = heldChanges.slice()
+    next.push({ done: function (m) { if (onDone) onDone(m || {}) }, fail: function (m) { if (onError) onError(m) } })
+    heldChanges = next
+  }
+  function changeMode(path, setBits, clearBits, recursive, pin, restore, onDone, onError) {
     record("changeMode", [path, setBits, clearBits, recursive])
-    if (modeResult.code && onError) onError(modeResult)
-    else if (onDone) onDone({})
+    var holds = modeHolds.slice()
+    holds.push({ pin: String(pin || ""), restore: restore === true })
+    modeHolds = holds
+    if (holdChanges) holdChange(onDone, onError)
+    else if (modeResult.code && onError) onError(modeResult)
+    else if (onDone) onDone(modeResult.done || {})
   }
   property var ownerResult: ({})
   property string ownerPin: ""
   function changeOwner(path, owner, group, recursive, privileged, pin, onDone, onError) {
     record("changeOwner", [path, owner, group, recursive, privileged === true])
     ownerPin = String(pin || "")
-    if (ownerResult.code && onError) onError(ownerResult)
+    if (holdChanges) holdChange(onDone, onError)
+    else if (ownerResult.code && onError) onError(ownerResult)
     else if (onDone) onDone({})
   }
   function beginTransfer(op, sources, dest, conflict) { record("beginTransfer", [op, sources, dest, conflict]); return 1 }
-  function trashPaths(paths, onDone, onError) { record("trashPaths", [paths]); if (onDone) onDone() }
-  function deletePaths(paths, onDone, onError) { record("deletePaths", [paths]); if (onDone) onDone({ results: [] }) }
-  function restoreFromTrash(names, onDone, onError) {
-    record("restoreFromTrash", [names])
-    if (onDone) onDone({ results: names.map(function (n) { return { path: n, ok: true } }) })
+  property var trashResults: null
+  property var deleteResults: null
+  function okResults(paths) { return paths.map(function (p) { return { path: p, ok: true } }) }
+  function trashPaths(paths, onDone, onError) { record("trashPaths", [paths]); if (onDone) onDone({ results: trashResults || okResults(paths) }) }
+  function deletePaths(paths, onDone, onError) { record("deletePaths", [paths]); if (onDone) onDone({ results: deleteResults || okResults(paths) }) }
+  property var undoResult: null
+  function undo(onDone, onError) {
+    record("undo", [])
+    if (undoResult && undoResult.error) onError(undoResult.error)
+    else onDone({ label: "Move 2 items" }, undoResult || ({}))
+  }
+  function redo(onDone, onError) {
+    record("redo", [])
+    if (undoResult && undoResult.error) onError(undoResult.error)
+    else onDone({ label: "Move 2 items" }, undoResult || ({}))
+  }
+  property var restoreResults: null
+  function restoreFromTrash(paths, onDone, onError) {
+    record("restoreFromTrash", [paths])
+    if (onDone) onDone({ results: restoreResults || paths.map(function (n) { return { path: n, ok: true } }) })
   }
   function toggleHiddenDrive(key) { record("toggleHiddenDrive", [key]) }
   property var mountResult: ({ path: "/tmp/docs" })
   function mountDrive(device, onDone, onError) {
     record("mountDrive", [device])
-    if (mountResult.error) { if (onError) onError({ message: mountResult.error }) }
+    if (mountResult.error) { if (onError) onError({ code: mountResult.code, message: mountResult.error }) }
     else if (onDone) onDone(mountResult)
   }
   property var unmountResult: ({})
@@ -184,21 +289,55 @@ QtObject {
   }
   function disconnectServer(path, onDone, onError) { record("disconnectServer", [path]) }
   function copyToClipboardText(text) { record("copyToClipboardText", [text]) }
-  function emptyTrash(onDone) { record("emptyTrash", []); trashCount = 0; if (onDone) onDone({}) }
+  property var emptyResult: null
+  function emptyTrash(onDone, onError) { record("emptyTrash", []); trashCount = 0; if (onDone) onDone(emptyResult || { left: 0, failed: [] }) }
   function peekFile(path, limit, onDone, onError) { record("peekFile", [path]); onDone({ text: "key: value\n", binary: false, truncated: false }) }
   function openWith(command, path, inTerminal) { record("openWith", [command, path, inTerminal]) }
   function setDefaultApp(path, desktopId) { record("setDefaultApp", [path, desktopId]) }
   function runCommandOn(text, path) { record("runCommandOn", [text, path]); return true }
   function openExternally(path) { record("openExternally", [path]) }
   function openExternallyFiles(paths) { record("openExternallyFiles", [paths]) }
+  function appCommand(app) {
+    var exec = Model.tokenizeCommand(String((app && app.execString) || ""))
+    return exec.length > 0 ? exec : Array.prototype.slice.call((app && app.command) || [])
+  }
   property bool agentAvailable: false
   property string agentName: "Claude Code"
-  function openEditor(path) { record("openEditor", [path]) }
+  property string omarchyEditor: "nvim"
+  property string omarchyAgent: ""
+  property bool omarchyAgentFound: false
+  property bool claudeAvailable: false
+  property var programsFound: ({ code: true, nvim: true, nano: true })
+  readonly property var editorApps: Model.knownEditors.filter(function (e) { return mock.programsFound[e.id] === true })
+  readonly property string editorChoice: String(settingNow("editorChoice", "") || "")
+  readonly property string editorCommand: String(settingNow("editor", "") || "").trim()
+  property var missingPrograms: ({})
+  function refreshDefaults() { record("refreshDefaults", []); return 0 }
+  function checkProgram(command, onResult) {
+    var program = Model.commandProgram(command)
+    record("checkProgram", [program])
+    Qt.callLater(function () { onResult(program !== "" && mock.missingPrograms[program] !== true) })
+    return 0
+  }
+  function editorPlan(onPlan) {
+    if (editorChoice === "omarchy" || editorChoice === "omafile") { onPlan({ mode: editorChoice }); return }
+    var command = editorCommand
+    if (!command) { onPlan({ ask: true, error: "" }); return }
+    checkProgram(command, function (found) { onPlan(found ? { mode: "own", command: command } : { ask: true, error: command }) })
+  }
+  function launchEditor(plan, paths) { record("launchEditor", [plan, paths]) }
+  function setOmarchyEditor(id) { record("setOmarchyEditor", [id]); omarchyEditor = id; return true }
   function openAgent(path) { record("openAgent", [path]) }
   property var compressResult: null
   function makeDirectory(path, onDone, onError) { record("makeDirectory", [path]); if (onDone) onDone({}) }
   function makeFile(path, onDone, onError) { record("makeFile", [path]); if (onDone) onDone({}) }
   function makeLink(path, target, onDone, onError) { record("makeLink", [path, target]); if (onDone) onDone({}) }
+  property var transcodeResult: null
+  function transcodePaths(paths, onDone, onError) {
+    record("transcodePaths", [paths])
+    if (transcodeResult && transcodeResult.error) { if (onError) onError({ message: transcodeResult.error, code: transcodeResult.code }) }
+    else if (onDone) onDone({ launched: paths.length })
+  }
   function compressPaths(paths, name, onDone, onError) {
     record("compressPaths", [paths, name])
     if (compressResult && compressResult.error) { if (onError) onError({ message: compressResult.error, code: compressResult.code }) }
@@ -211,7 +350,13 @@ QtObject {
     if (out && out.error) { if (onError) onError({ message: out.error }) }
     else if (onDone) onDone({ path: out ? out.path : path.replace(/\.zip$/, "") })
   }
-  function thumbnailFor(path, mtime, bucket, onReady) { record("thumbnailFor", [path, mtime, bucket]); onReady(""); return null }
+  property string thumbResult: ""
+  property var thumbResults: ({})
+  function thumbnailFor(path, mtime, bucket, onReady) {
+    record("thumbnailFor", [path, mtime, bucket])
+    onReady(thumbResults[bucket] !== undefined ? thumbResults[bucket] : thumbResult)
+    return null
+  }
   function releaseThumbnail(ticket) {}
   function finishPick(result, request) { record("finishPick", [result, request]); pickRequest = null }
   property var systemClipboard: null
@@ -226,8 +371,6 @@ QtObject {
     return 9
   }
   function isRemotePath(p) { return remoteRoots.some(function (r) { return Model.isWithin(p, r) }) }
-  function isGvfsPath(p) { return false }
-  function setUiVisible(v) {}
   function resolveConflict(id, action, all, seq) { record("resolveConflict", [id, action, all, seq]) }
   function transferOwner(id) { return null }
   function readClipboardText(onText) { record("readClipboardText", []); Qt.callLater(function () { onText(mock.clipboardText) }) }

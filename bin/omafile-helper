@@ -162,10 +162,6 @@ def op_list(req, cancel_event):
                 if not hidden and name_str.startswith("."):
                     continue
                 if remote:
-                    # GVFS mounts carry the type in the directory entry; a
-                    # per-entry stat would cost a round trip per file on a
-                    # network share, so size and mtime stay 0 until the shell
-                    # stats the item on demand.
                     try:
                         if entry.is_symlink():
                             kind, size, mode = "l", 0, stat.S_IFLNK
@@ -309,8 +305,6 @@ def inotify_loop(handle):
 
 def poll_loop(handle):
     last_snapshot = None
-    # On GVFS mounts inotify is unavailable and a per-entry stat would cost a
-    # round trip per file every 2 seconds, so the snapshot is names only.
     names_only = is_gvfs_path(handle.path_bytes)
     while not handle.stop_event.wait(2.0):
         snap = None
@@ -381,22 +375,20 @@ def op_watch(req):
     except OSError as e:
         send_error(req_id, errno_code(e), e.strerror or str(e), path)
         return
-    old = None
     with WATCH_LOCK:
-        old = WATCHES.get(path)
-        handle = start_watch(req_id, path_bytes)
-        WATCHES[path] = handle
+        old = WATCHES.pop(req_id, None)
+        WATCHES[req_id] = start_watch(req_id, path_bytes)
     if old:
         stop_watch(old)
 
 def op_unwatch(req):
-    path = req.get("path")
+    target = req.get("target")
     with WATCH_LOCK:
-        handle = WATCHES.pop(path, None)
+        handle = WATCHES.pop(target, None)
     if handle:
         stop_watch(handle)
     else:
-        send_error(req["id"], "EINVAL", "no such watch", path)
+        send_error(req["id"], "EINVAL", "no such watch")
 
 def op_stat(req):
     req_id = req["id"]
@@ -524,15 +516,6 @@ def open_checked(dir_fd, name, lst, flags):
         raise
 
 
-def write_all(fd, data):
-    view = memoryview(data)
-    while view:
-        written = os.write(fd, view)
-        if written <= 0:
-            raise OSError(errno.EIO, "the write made no progress")
-        view = view[written:]
-
-
 def copy_file_data(src_fd, dst_fd, progress_cb, cancel_event):
     copied = 0
     use_cfr = hasattr(os, "copy_file_range")
@@ -558,9 +541,32 @@ def copy_file_data(src_fd, dst_fd, progress_cb, cancel_event):
     return copied
 
 
+def process_umask():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError, IndexError):
+        pass
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
+UMASK = process_umask()
+
+
+def copied_mode(lst):
+    mode = stat.S_IMODE(lst.st_mode)
+    if lst.st_uid == os.geteuid():
+        return mode
+    return mode & ~(stat.S_ISUID | stat.S_ISGID) & ~UMASK
+
+
 def copy_meta_fd(fd, lst):
     try:
-        os.fchmod(fd, stat.S_IMODE(lst.st_mode))
+        os.fchmod(fd, copied_mode(lst))
     except OSError:
         pass
     try:
@@ -588,11 +594,195 @@ def unique_name_at(dir_fd, name_bytes):
         n += 1
 
 
-def remove_at(dir_fd, name, existing):
-    if stat.S_ISDIR(existing.st_mode):
-        shutil.rmtree(name, dir_fd=dir_fd)
-    else:
+def work_prefix(kind):
+    return b".omafile-%s-%d." % (kind, os.getpid())
+
+
+WORK_NAME = re.compile(rb"^\.omafile-(?:part|extract|compress|transcode)-(\d+)\.")
+_SWEPT = set()
+_SWEPT_LOCK = threading.Lock()
+
+
+def helper_gone(pid):
+    if pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def sweep_abandoned(dir_fd):
+    try:
+        here = os.fstat(dir_fd)
+    except OSError:
+        return
+    with _SWEPT_LOCK:
+        if (here.st_dev, here.st_ino) in _SWEPT:
+            return
+        _SWEPT.add((here.st_dev, here.st_ino))
+    try:
+        listing = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return
+    try:
+        names = os.listdir(listing)
+    except OSError:
+        return
+    finally:
+        os.close(listing)
+    for raw in names:
+        name = os.fsencode(raw)
+        found = WORK_NAME.match(name)
+        if not found or not helper_gone(int(found.group(1))):
+            continue
+        try:
+            lst = os.lstat(name, dir_fd=dir_fd)
+            if lst.st_uid == os.geteuid():
+                remove_tree_at(dir_fd, name, lst, lst.st_dev, name, [])
+        except (OSError, Cancelled):
+            continue
+
+
+def temp_name_at(dst_fd):
+    sweep_abandoned(dst_fd)
+    while True:
+        candidate = work_prefix(b"part") + os.urandom(6).hex().encode()
+        if lstat_at(dst_fd, candidate) is None:
+            return candidate
+
+
+LEFT_LIMIT = 50
+OTHER_DRIVE = "it is on another drive"
+CHANGED_DURING_MOVE = "it changed during the move, so the original was kept"
+
+
+def note_left(left, path_bytes, message):
+    if len(left) < LEFT_LIMIT:
+        left.append({"path": to_str(path_bytes), "message": message})
+
+
+def same_node(now, then):
+    return (now is not None and then is not None and stat.S_IFMT(now.st_mode) == stat.S_IFMT(then.st_mode)
+            and (now.st_dev, now.st_ino) == (then.st_dev, then.st_ino))
+
+
+def same_content(now, then):
+    return (stat.S_IFMT(now.st_mode) == stat.S_IFMT(then.st_mode)
+            and (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) == (then.st_dev, then.st_ino, then.st_size, then.st_mtime_ns))
+
+
+def remove_empty_dir(dir_fd, name, lst, shown, left):
+    try:
+        now = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        note_left(left, shown, e.strerror or str(e))
+        return False
+    if (now.st_dev, now.st_ino) != (lst.st_dev, lst.st_ino) or not stat.S_ISDIR(now.st_mode):
+        note_left(left, shown, "it was replaced while it was being removed")
+        return False
+    try:
+        os.rmdir(name, dir_fd=dir_fd)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        busy = e.errno in (errno.ENOTEMPTY, errno.EEXIST)
+        note_left(left, shown, "new items appeared in it" if busy else (e.strerror or str(e)))
+        return False
+
+
+def unlink_leaf(dir_fd, name, shown, left):
+    try:
         os.unlink(name, dir_fd=dir_fd)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        note_left(left, shown, e.strerror or str(e))
+        return False
+
+
+def removal_frame(dir_fd, name, lst, shown, left):
+    try:
+        fd = open_checked(dir_fd, name, lst, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as e:
+        note_left(left, shown, e.strerror or str(e))
+        return None
+    try:
+        names = [os.fsencode(n) for n in os.listdir(fd)]
+    except OSError as e:
+        os.close(fd)
+        note_left(left, shown, e.strerror or str(e))
+        return None
+    return {"fd": fd, "names": names, "parent": dir_fd, "name": name, "lst": lst, "path": shown, "clean": True}
+
+
+def remove_tree_at(dir_fd, name, lst, dev, shown, left, cancel_event=None):
+    if lst.st_dev != dev:
+        note_left(left, shown, OTHER_DRIVE)
+        return False
+    if not stat.S_ISDIR(lst.st_mode):
+        return unlink_leaf(dir_fd, name, shown, left)
+    first = removal_frame(dir_fd, name, lst, shown, left)
+    if first is None:
+        return False
+    frames = [first]
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise Cancelled()
+            frame = frames[-1]
+            if frame["names"]:
+                child = frame["names"].pop()
+                child_path = os.path.join(frame["path"], child)
+                try:
+                    clst = os.lstat(child, dir_fd=frame["fd"])
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    note_left(left, child_path, e.strerror or str(e))
+                    frame["clean"] = False
+                    continue
+                if clst.st_dev != dev:
+                    note_left(left, child_path, OTHER_DRIVE)
+                    frame["clean"] = False
+                elif stat.S_ISDIR(clst.st_mode):
+                    nxt = removal_frame(frame["fd"], child, clst, child_path, left)
+                    if nxt is None:
+                        frame["clean"] = False
+                    else:
+                        frames.append(nxt)
+                elif not unlink_leaf(frame["fd"], child, child_path, left):
+                    frame["clean"] = False
+                continue
+            frames.pop()
+            os.close(frame["fd"])
+            gone = frame["clean"] and remove_empty_dir(frame["parent"], frame["name"], frame["lst"], frame["path"], left)
+            if not frames:
+                return gone
+            if not gone:
+                frames[-1]["clean"] = False
+    finally:
+        for frame in frames:
+            os.close(frame["fd"])
+
+
+def left_message(left, fallback):
+    if not left:
+        return fallback
+    first = left[0]
+    text = first["path"] + ": " + first["message"]
+    if len(left) == 1:
+        return text
+    if len(left) >= LEFT_LIMIT:
+        return text + ", and more"
+    return "%s, and %d more" % (text, len(left) - 1)
 
 
 PATH_OPEN_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
@@ -668,37 +858,16 @@ def trusted_link_target(dir_fd, name, mounts, message, shown):
         os.close(fd)
 
 
-def resolve_trusted_leaf(path_bytes):
-    mounts = None
-    current = os.path.normpath(path_bytes)
-    for _ in range(MAX_LINK_HOPS):
-        pfd, leaf = open_parent_safely(current)
-        try:
-            lst = lstat_at(pfd, leaf)
-            base = real_dir(pfd)
-            if lst is None or not stat.S_ISLNK(lst.st_mode):
-                return os.path.join(base, leaf)
-            if mounts is None:
-                mounts = mount_entries()
-            target = trusted_link_target(pfd, leaf, mounts, "this is a link Omafile will not follow", current)
-            if target is None:
-                return os.path.join(base, leaf)
-        finally:
-            os.close(pfd)
-        current = os.path.normpath(target if target.startswith(b"/") else os.path.join(base, target))
-    raise OSError(errno.ELOOP, "too many links", to_str(path_bytes))
-
-
 def open_dir_safely(path_bytes, create=False, check=None):
     if not path_bytes.startswith(b"/"):
         raise OSError(errno.EINVAL, "path must be absolute", to_str(path_bytes))
     fd = os.open(b"/", PATH_OPEN_FLAGS)
+    if check is not None:
+        check(os.fstat(fd))
     pending = [c for c in path_bytes.split(b"/") if c]
     hops = 0
     mounts = None
     try:
-        if check is not None:
-            check(os.fstat(fd))
         while pending:
             comp = pending.pop(0)
             if comp == b".":
@@ -760,8 +929,24 @@ def open_parent_safely(path_bytes, check=None):
     return open_dir_safely(os.path.dirname(path_bytes) or b"/", check=check), name
 
 
-def folder_we_control(st):
-    return st.st_uid in (0, os.geteuid()) and not (st.st_mode & UNSAFE_WRITE_BITS and not st.st_mode & stat.S_ISVTX)
+PR_SET_PDEATHSIG = 1
+try:
+    _PRCTL = ctypes.CDLL(None, use_errno=True).prctl
+    _PRCTL.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    _PRCTL.restype = ctypes.c_int
+except (OSError, AttributeError, TypeError):
+    _PRCTL = None
+
+
+def orphan_guard():
+    if _PRCTL is None:
+        return None
+    parent = os.getpid()
+
+    def arm():
+        if _PRCTL(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent:
+            os._exit(127)
+    return arm
 
 
 RENAME_NOREPLACE = 1
@@ -792,19 +977,25 @@ def open_parent(path_bytes):
     return fd
 
 
-def resolve_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, conflict_mode, job_state, directory=False, folders=False, file_over_folder=False):
-    if not folders and conflict_mode == "ask" and job_state.get("hasFolders") and "mergeDirs" not in job_state:
-        choice = resolve_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, conflict_mode, job_state, folders=True)
-        if choice not in ("overwrite", "merge"):
-            return "cancel"
-        job_state["mergeDirs"] = choice == "merge"
-    if not folders and directory and job_state.get("mergeDirs"):
-        return "merge"
+def resolve_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, conflict_mode, job_state, both_dirs=False, over_folder=False):
     apply_all = job_state.get("applyAll")
-    if not folders and apply_all and not (file_over_folder and apply_all == "overwrite"):
+    dest_folder = both_dirs or over_folder
+    if both_dirs and conflict_mode == "ask":
+        if "mergeDirs" not in job_state and apply_all not in ("skip", "rename"):
+            choice = ask_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, job_state, True)
+            if choice not in ("overwrite", "merge"):
+                return "cancel"
+            job_state["mergeDirs"] = choice == "merge"
+        if job_state.get("mergeDirs"):
+            return "merge"
+    if apply_all and not (dest_folder and apply_all == "overwrite" and not job_state.get("applyAllFolders")):
         return apply_all
     if conflict_mode != "ask":
         return conflict_mode
+    return ask_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, job_state, False, dest_folder)
+
+
+def ask_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, job_state, folders, dest_folder=False):
     try:
         dlst = os.lstat(dest_bytes)
         dkind, dsize, _ = classify(dest_bytes, dlst)
@@ -816,6 +1007,7 @@ def resolve_conflict(req_id, cancel_event, source_str, dest_str, dest_bytes, con
     action = info["action"] if info else "cancel"
     if not folders and info and info.get("applyAll") and action in ("overwrite", "skip", "rename"):
         job_state["applyAll"] = action
+        job_state["applyAllFolders"] = dest_folder
     return action
 
 def wait_resolution(req_id, cancel_event, payload):
@@ -853,9 +1045,334 @@ def op_resolve(req):
             info["applyAll"] = apply_all
             info["event"].set()
 
+class CopyJob:
+    def __init__(self, req_id, cancel_event, conflict_mode, progress=True):
+        self.req_id = req_id
+        self.cancel_event = cancel_event
+        self.conflict_mode = conflict_mode
+        self.progress = progress
+        self.copied = 0
+        self.skipped = 0
+        self.errors = []
+        self.kept = []
+        self.bytes_done = 0
+        self.files_done = 0
+        self.total_bytes = 0
+        self.total_files = 0
+        self.start_time = time.monotonic()
+        self.last_progress = 0.0
+        self.state = {}
+        self.top = {"name": None, "merged": False}
+
+    def check_cancel(self):
+        if self.cancel_event.is_set():
+            raise Cancelled()
+
+    def emit_progress(self, current_str, force=False):
+        if not self.progress:
+            return
+        now = time.monotonic()
+        if force or now - self.last_progress >= PROGRESS_INTERVAL:
+            elapsed = now - self.start_time
+            rate = self.bytes_done / elapsed if elapsed > 0 else 0
+            emit({"id": self.req_id, "t": "progress", "bytes": self.bytes_done, "total": self.total_bytes,
+                  "files": self.files_done, "filesTotal": self.total_files, "current": current_str, "rate": rate})
+            self.last_progress = now
+
+    def fail(self, path_bytes, e):
+        self.errors.append({"path": to_str(path_bytes), "message": e.strerror or str(e)})
+
+    def tally(self):
+        return (len(self.errors), self.skipped, len(self.kept))
+
+    def problem(self):
+        for item in self.errors + self.kept:
+            return item["path"] + ": " + item["message"]
+        return ""
+
+    def prescan(self, p):
+        try:
+            lst = os.lstat(p)
+        except OSError:
+            return
+        self.total_files += 1
+        if stat.S_ISLNK(lst.st_mode):
+            return
+        if stat.S_ISDIR(lst.st_mode):
+            try:
+                with os.scandir(p) as it:
+                    for e in it:
+                        if self.cancel_event.is_set():
+                            return
+                        self.prescan(e.path)
+            except OSError:
+                pass
+        else:
+            self.total_bytes += lst.st_size
+
+    def on_other_drive(self, src_fd, lst, src_path):
+        if lst.st_dev == os.fstat(src_fd).st_dev:
+            return False
+        note_left(self.kept, src_path, OTHER_DRIVE)
+        return True
+
+    def place_target(self, src_lst, src_fd, dst_fd, dst_name, src_path, dst_path, same_action, merge_dirs, top):
+        result = self.place_target_inner(src_lst, src_fd, dst_fd, dst_name, src_path, dst_path, same_action, merge_dirs)
+        if top:
+            self.top["name"] = result[0]
+            self.top["merged"] = result[2]
+        return result
+
+    def settle_conflict(self, src_lst, dst_fd, dst_name, src_path, dst_path, same_action):
+        for _ in range(MAX_LINK_HOPS):
+            existing = lstat_at(dst_fd, dst_name)
+            if existing is None:
+                return None, None
+            if (existing.st_dev, existing.st_ino) == (src_lst.st_dev, src_lst.st_ino):
+                return existing, same_action
+            over_folder = stat.S_ISDIR(existing.st_mode)
+            both_dirs = over_folder and stat.S_ISDIR(src_lst.st_mode)
+            action = resolve_conflict(self.req_id, self.cancel_event, to_str(src_path), to_str(dst_path), dst_path,
+                                      self.conflict_mode, self.state, both_dirs, over_folder)
+            if same_node(lstat_at(dst_fd, dst_name), existing):
+                return existing, action
+        raise OSError(errno.ELOOP, "the item it would replace keeps changing")
+
+    def place_target_inner(self, src_lst, src_fd, dst_fd, dst_name, src_path, dst_path, same_action, merge_dirs):
+        try:
+            existing, action = self.settle_conflict(src_lst, dst_fd, dst_name, src_path, dst_path, same_action)
+        except OSError as e:
+            self.fail(src_path, e)
+            return None, False, False
+        if existing is None:
+            return dst_name, False, False
+        over_folder = stat.S_ISDIR(existing.st_mode)
+        both_dirs = over_folder and stat.S_ISDIR(src_lst.st_mode)
+        if action == "merge" and both_dirs:
+            return dst_name, False, True
+        if action == "cancel":
+            raise Cancelled()
+        if action == "skip":
+            self.skipped += 1
+            return None, False, False
+        if action == "rename":
+            return unique_name_at(dst_fd, dst_name), False, False
+        if action == "overwrite":
+            if self.state.get("mergeDirs", merge_dirs) and both_dirs:
+                return dst_name, False, True
+            if not over_folder and not stat.S_ISDIR(src_lst.st_mode):
+                return dst_name, True, False
+            try:
+                if over_folder and inside_or_same(real_dir(src_fd), os.path.join(real_dir(dst_fd), dst_name)):
+                    raise OSError(errno.EINVAL, "the folder being replaced holds this item")
+                left = []
+                if not remove_tree_at(dst_fd, dst_name, existing, os.fstat(dst_fd).st_dev, dst_path, left, self.cancel_event):
+                    raise OSError(errno.ENOTEMPTY, "could not remove what it replaces: " + left_message(left, ""))
+            except OSError as e:
+                self.fail(src_path, e)
+                return None, False, False
+            return dst_name, False, False
+        raise Cancelled()
+
+    def remove_copied(self, src_fd, src_name, opened, src_path):
+        try:
+            now = os.lstat(src_name, dir_fd=src_fd)
+        except FileNotFoundError:
+            return True
+        except OSError as e:
+            note_left(self.kept, src_path, e.strerror or str(e))
+            return False
+        if same_content(now, opened):
+            try:
+                os.unlink(src_name, dir_fd=src_fd)
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError as e:
+                note_left(self.kept, src_path, e.strerror or str(e))
+                return False
+        note_left(self.kept, src_path, CHANGED_DURING_MOVE)
+        return False
+
+    def copy_at(self, src_fd, src_name, dst_fd, dst_name, src_path, dst_path, same_action="rename", moving=False,
+                top=False, placed=None):
+        self.check_cancel()
+        try:
+            lst = os.lstat(src_name, dir_fd=src_fd)
+        except OSError as e:
+            self.fail(src_path, e)
+            return False
+        if moving and self.on_other_drive(src_fd, lst, src_path):
+            return False
+        if placed is None:
+            placed = self.place_target(lst, src_fd, dst_fd, dst_name, src_path, dst_path, same_action, True, top)
+        target, replace, merged = placed
+        if target is None:
+            return False
+        src_str = to_str(src_path)
+        self.emit_progress(src_str)
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                link = os.readlink(src_name, dir_fd=src_fd)
+                tmp = temp_name_at(dst_fd)
+                os.symlink(link, tmp, dir_fd=dst_fd)
+                try:
+                    if replace:
+                        os.rename(tmp, target, src_dir_fd=dst_fd, dst_dir_fd=dst_fd)
+                    else:
+                        rename_noreplace(tmp, dst_fd, target, dst_fd)
+                except OSError:
+                    os.unlink(tmp, dir_fd=dst_fd)
+                    raise
+            except OSError as e:
+                self.fail(src_path, e)
+                return False
+            self.files_done += 1
+            self.copied += 1
+            return self.remove_copied(src_fd, src_name, lst, src_path) if moving else True
+        if stat.S_ISDIR(lst.st_mode):
+            try:
+                child_src = open_checked(src_fd, src_name, lst, os.O_RDONLY | os.O_DIRECTORY)
+            except OSError as e:
+                self.fail(src_path, e)
+                return False
+            made = False
+            try:
+                for _ in range(MAX_LINK_HOPS):
+                    if merged:
+                        break
+                    try:
+                        os.mkdir(target, 0o700, dir_fd=dst_fd)
+                        made = True
+                        break
+                    except FileExistsError:
+                        target, replace, merged = self.place_target(lst, src_fd, dst_fd, target, src_path,
+                                                                    os.path.join(os.path.dirname(dst_path), target),
+                                                                    same_action, True, top)
+                        if target is None:
+                            os.close(child_src)
+                            return False
+                else:
+                    raise OSError(errno.ELOOP, "this folder keeps changing")
+                child_dst = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dst_fd)
+            except OSError as e:
+                os.close(child_src)
+                self.fail(src_path, e)
+                return False
+            whole = True
+            try:
+                try:
+                    names = sorted(os.fsencode(n) for n in os.listdir(child_src))
+                except OSError as e:
+                    self.fail(src_path, e)
+                    names = []
+                    whole = False
+                for name in names:
+                    self.check_cancel()
+                    child_src_path = os.path.join(src_path, name)
+                    child_dst_path = os.path.join(os.path.dirname(dst_path), target, name)
+                    if moving:
+                        whole = self.move_at(child_src, name, child_dst, name, child_src_path, child_dst_path) and whole
+                    else:
+                        self.copy_at(child_src, name, child_dst, name, child_src_path, child_dst_path)
+                if made:
+                    copy_meta_fd(child_dst, lst)
+            finally:
+                os.close(child_src)
+                os.close(child_dst)
+            self.files_done += 1
+            self.copied += 1
+            if not moving:
+                return True
+            return whole and remove_empty_dir(src_fd, src_name, lst, src_path, self.kept)
+        if stat.S_ISREG(lst.st_mode):
+            base = self.bytes_done
+
+            def progress_cb(n):
+                self.bytes_done = base + n
+                self.emit_progress(src_str)
+
+            try:
+                file_src = open_checked(src_fd, src_name, lst, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as e:
+                self.fail(src_path, e)
+                return False
+            try:
+                opened = os.fstat(file_src)
+                tmp = temp_name_at(dst_fd)
+                file_dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                   0o600, dir_fd=dst_fd)
+            except OSError as e:
+                os.close(file_src)
+                self.fail(src_path, e)
+                return False
+            placed = False
+            try:
+                copy_file_data(file_src, file_dst, progress_cb, self.cancel_event)
+                copy_meta_fd(file_dst, lst)
+                os.close(file_dst)
+                file_dst = None
+                if replace:
+                    os.rename(tmp, target, src_dir_fd=dst_fd, dst_dir_fd=dst_fd)
+                else:
+                    rename_noreplace(tmp, dst_fd, target, dst_fd)
+                placed = True
+            except Cancelled:
+                raise
+            except OSError as e:
+                self.fail(src_path, e)
+                self.bytes_done = base
+                return False
+            finally:
+                os.close(file_src)
+                if file_dst is not None:
+                    os.close(file_dst)
+                if not placed:
+                    try:
+                        os.unlink(tmp, dir_fd=dst_fd)
+                    except OSError:
+                        pass
+            self.bytes_done = base + lst.st_size
+            self.files_done += 1
+            self.copied += 1
+            return self.remove_copied(src_fd, src_name, opened, src_path) if moving else True
+        self.fail(src_path, OSError(errno.EINVAL, "special files are not copied"))
+        return False
+
+    def move_at(self, src_fd, src_name, dst_fd, dst_name, src_path, dst_path, top=False):
+        self.check_cancel()
+        try:
+            lst = os.lstat(src_name, dir_fd=src_fd)
+        except OSError as e:
+            self.fail(src_path, e)
+            return False
+        target, replace, merged = self.place_target(lst, src_fd, dst_fd, dst_name, src_path, dst_path, "skip", True,
+                                                    top)
+        if target is None:
+            return False
+        if merged:
+            return self.copy_at(src_fd, src_name, dst_fd, target, src_path, dst_path, "skip", moving=True, top=top,
+                                placed=(target, replace, merged))
+        self.emit_progress(to_str(src_path))
+        try:
+            if replace:
+                os.rename(src_name, target, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+            else:
+                rename_noreplace(src_name, src_fd, target, dst_fd)
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                self.fail(src_path, e)
+                return False
+            return self.copy_at(src_fd, src_name, dst_fd, target, src_path,
+                                os.path.join(os.path.dirname(dst_path), target), "skip", moving=True, top=top,
+                                placed=(target, replace, merged))
+        self.bytes_done += 0 if stat.S_ISDIR(lst.st_mode) else lst.st_size
+        self.files_done += 1
+        self.copied += 1
+        return True
+
+
 def op_copy_move(req, cancel_event, is_move, complete=None):
-    if complete is None:
-        complete = send_done
     req_id = req["id"]
     sources = req.get("sources") or []
     dest = req.get("dest")
@@ -872,275 +1389,12 @@ def op_copy_move(req, cancel_event, is_move, complete=None):
     except OSError as e:
         send_error(req_id, errno_code(e), e.strerror or str(e), dest)
         return
-
-    total_bytes = 0
-    total_files = 0
-    has_folders = False
-
-    def prescan(p):
-        nonlocal total_bytes, total_files, has_folders
-        try:
-            lst = os.lstat(p)
-        except OSError:
-            return
-        total_files += 1
-        if stat.S_ISLNK(lst.st_mode):
-            return
-        if stat.S_ISDIR(lst.st_mode):
-            has_folders = True
-            try:
-                with os.scandir(p) as it:
-                    for e in it:
-                        if cancel_event.is_set():
-                            return
-                        prescan(e.path)
-            except OSError:
-                pass
-        else:
-            total_bytes += lst.st_size
-
+    job = CopyJob(req_id, cancel_event, conflict_mode)
     for s in sources:
-        prescan(to_bytes(s))
+        job.prescan(to_bytes(s))
     if cancel_event.is_set():
         send_error(req_id, "ECANCELED", "cancelled")
         return
-
-    copied = 0
-    skipped = 0
-    errors = []
-    bytes_done = [0]
-    files_done = [0]
-    start_time = time.monotonic()
-    last_progress = [0.0]
-    job_state = {"hasFolders": has_folders}
-
-    def emit_progress(current_str, force=False):
-        now = time.monotonic()
-        if force or now - last_progress[0] >= PROGRESS_INTERVAL:
-            elapsed = now - start_time
-            rate = bytes_done[0] / elapsed if elapsed > 0 else 0
-            emit({"id": req_id, "t": "progress", "bytes": bytes_done[0], "total": total_bytes,
-                  "files": files_done[0], "filesTotal": total_files, "current": current_str, "rate": rate})
-            last_progress[0] = now
-
-    def fail(path_bytes, e):
-        errors.append({"path": to_str(path_bytes), "message": e.strerror or str(e)})
-
-    top = {"armed": False, "name": None, "merged": False}
-
-    def place_target(src_lst, src_fd, dst_fd, dst_name, src_path, dst_path, same_action, merge_dirs):
-        nonlocal skipped
-        armed = top["armed"]
-        top["armed"] = False
-        result = place_target_inner(src_lst, src_fd, dst_fd, dst_name, src_path, dst_path, same_action, merge_dirs)
-        if armed:
-            top["name"] = result[0]
-            top["merged"] = result[2]
-        return result
-
-    def place_target_inner(src_lst, src_fd, dst_fd, dst_name, src_path, dst_path, same_action, merge_dirs):
-        nonlocal skipped
-        existing = lstat_at(dst_fd, dst_name)
-        if existing is None:
-            return dst_name, False, False
-        both_dirs = stat.S_ISDIR(existing.st_mode) and stat.S_ISDIR(src_lst.st_mode)
-        if (existing.st_dev, existing.st_ino) == (src_lst.st_dev, src_lst.st_ino):
-            action = same_action
-        else:
-            action = resolve_conflict(req_id, cancel_event, to_str(src_path), to_str(dst_path), dst_path, conflict_mode, job_state,
-                                      directory=both_dirs, file_over_folder=stat.S_ISDIR(existing.st_mode) and not both_dirs)
-        if action == "merge" and both_dirs:
-            return dst_name, False, True
-        if action == "cancel":
-            raise Cancelled()
-        if action == "skip":
-            skipped += 1
-            return None, False, False
-        if action == "rename":
-            return unique_name_at(dst_fd, dst_name), False, False
-        if action == "overwrite":
-            if job_state.get("mergeDirs", merge_dirs) and both_dirs:
-                return dst_name, False, True
-            if not stat.S_ISDIR(existing.st_mode) and not stat.S_ISDIR(src_lst.st_mode):
-                return dst_name, True, False
-            try:
-                if stat.S_ISDIR(existing.st_mode) and inside_or_same(real_dir(src_fd), os.path.join(real_dir(dst_fd), dst_name)):
-                    raise OSError(errno.EINVAL, "the folder being replaced holds this item")
-                remove_at(dst_fd, dst_name, existing)
-            except OSError as e:
-                fail(src_path, e)
-                return None, False, False
-            return dst_name, False, False
-        raise Cancelled()
-
-    def temp_name_at(dst_fd):
-        while True:
-            candidate = to_bytes(".omafile-part-%s" % os.urandom(6).hex())
-            if lstat_at(dst_fd, candidate) is None:
-                return candidate
-
-    def copy_at(src_fd, src_name, dst_fd, dst_name, src_path, dst_path, same_action="rename", moving=False):
-        nonlocal copied
-        if cancel_event.is_set():
-            raise Cancelled()
-        try:
-            lst = os.lstat(src_name, dir_fd=src_fd)
-        except OSError as e:
-            fail(src_path, e)
-            return
-        target, replace, _ = place_target(lst, src_fd, dst_fd, dst_name, src_path, dst_path, same_action, True)
-        if target is None:
-            return
-        src_str = to_str(src_path)
-        emit_progress(src_str)
-        if stat.S_ISLNK(lst.st_mode):
-            try:
-                link = os.readlink(src_name, dir_fd=src_fd)
-                tmp = temp_name_at(dst_fd)
-                os.symlink(link, tmp, dir_fd=dst_fd)
-                try:
-                    if replace:
-                        os.rename(tmp, target, src_dir_fd=dst_fd, dst_dir_fd=dst_fd)
-                    else:
-                        rename_noreplace(tmp, dst_fd, target, dst_fd)
-                except OSError:
-                    os.unlink(tmp, dir_fd=dst_fd)
-                    raise
-            except OSError as e:
-                fail(src_path, e)
-                return
-            files_done[0] += 1
-            copied += 1
-        elif stat.S_ISDIR(lst.st_mode):
-            try:
-                child_src = open_checked(src_fd, src_name, lst, os.O_RDONLY | os.O_DIRECTORY)
-            except OSError as e:
-                fail(src_path, e)
-                return
-            try:
-                try:
-                    os.mkdir(target, 0o700, dir_fd=dst_fd)
-                except FileExistsError:
-                    pass
-                child_dst = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dst_fd)
-            except OSError as e:
-                os.close(child_src)
-                fail(src_path, e)
-                return
-            try:
-                try:
-                    names = sorted(os.fsencode(n) for n in os.listdir(child_src))
-                except OSError as e:
-                    fail(src_path, e)
-                    names = []
-                for name in names:
-                    if cancel_event.is_set():
-                        raise Cancelled()
-                    (move_at if moving else copy_at)(child_src, name, child_dst, name,
-                            os.path.join(src_path, name), os.path.join(os.path.dirname(dst_path), target, name))
-                copy_meta_fd(child_dst, lst)
-                if moving:
-                    try:
-                        os.rmdir(src_name, dir_fd=src_fd)
-                    except OSError as e:
-                        if e.errno != errno.ENOTEMPTY:
-                            fail(src_path, e)
-            finally:
-                os.close(child_src)
-                os.close(child_dst)
-            files_done[0] += 1
-            copied += 1
-        elif stat.S_ISREG(lst.st_mode):
-            base = bytes_done[0]
-
-            def progress_cb(n):
-                bytes_done[0] = base + n
-                emit_progress(src_str)
-
-            try:
-                file_src = open_checked(src_fd, src_name, lst, os.O_RDONLY | os.O_NONBLOCK)
-            except OSError as e:
-                fail(src_path, e)
-                return
-            try:
-                tmp = temp_name_at(dst_fd)
-                file_dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                   0o600, dir_fd=dst_fd)
-            except OSError as e:
-                os.close(file_src)
-                fail(src_path, e)
-                return
-            placed = False
-            try:
-                copy_file_data(file_src, file_dst, progress_cb, cancel_event)
-                copy_meta_fd(file_dst, lst)
-                os.close(file_dst)
-                file_dst = None
-                if replace:
-                    os.rename(tmp, target, src_dir_fd=dst_fd, dst_dir_fd=dst_fd)
-                else:
-                    rename_noreplace(tmp, dst_fd, target, dst_fd)
-                placed = True
-            except Cancelled:
-                raise
-            except OSError as e:
-                fail(src_path, e)
-                bytes_done[0] = base
-                return
-            finally:
-                os.close(file_src)
-                if file_dst is not None:
-                    os.close(file_dst)
-                if not placed:
-                    try:
-                        os.unlink(tmp, dir_fd=dst_fd)
-                    except OSError:
-                        pass
-            bytes_done[0] = base + lst.st_size
-            files_done[0] += 1
-            copied += 1
-        else:
-            fail(src_path, OSError(errno.EINVAL, "special files are not copied"))
-
-    def move_at(src_fd, src_name, dst_fd, dst_name, src_path, dst_path):
-        nonlocal copied
-        if cancel_event.is_set():
-            raise Cancelled()
-        try:
-            lst = os.lstat(src_name, dir_fd=src_fd)
-        except OSError as e:
-            fail(src_path, e)
-            return
-        target, replace, merged = place_target(lst, src_fd, dst_fd, dst_name, src_path, dst_path, "skip", False)
-        if target is None:
-            return
-        if merged:
-            copy_at(src_fd, src_name, dst_fd, target, src_path, dst_path, "skip", moving=True)
-            return
-        emit_progress(to_str(src_path))
-        try:
-            if replace:
-                os.rename(src_name, target, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
-            else:
-                rename_noreplace(src_name, src_fd, target, dst_fd)
-            size = 0 if stat.S_ISDIR(lst.st_mode) else lst.st_size
-            bytes_done[0] += size
-            files_done[0] += 1
-            copied += 1
-        except OSError as e:
-            if e.errno != errno.EXDEV:
-                fail(src_path, e)
-                return
-            before = len(errors)
-            skipped_before = skipped
-            copy_at(src_fd, src_name, dst_fd, target, src_path, os.path.join(os.path.dirname(dst_path), target), "skip")
-            if len(errors) != before or skipped != skipped_before:
-                return
-            try:
-                remove_at(src_fd, src_name, lst)
-            except OSError as e2:
-                fail(src_path, e2)
-
     try:
         dest_fd = open_dir_safely(dest_bytes)
         dfst = os.fstat(dest_fd)
@@ -1153,41 +1407,40 @@ def op_copy_move(req, cancel_event, is_move, complete=None):
     created = []
     try:
         for s in sources:
-            if cancel_event.is_set():
-                raise Cancelled()
+            job.check_cancel()
             src_bytes = to_bytes(s).rstrip(b"/") or b"/"
             name = os.path.basename(src_bytes)
             dst_bytes = os.path.join(dest_bytes, name)
             try:
                 parent_fd = open_parent(src_bytes)
             except OSError as e:
-                fail(src_bytes, e)
+                job.fail(src_bytes, e)
                 continue
-            before = (len(errors), skipped)
-            top["armed"] = True
-            top["name"] = None
-            top["merged"] = False
+            before = job.tally()
+            job.top["name"] = None
+            job.top["merged"] = False
             try:
                 src_lst = lstat_at(parent_fd, name)
                 if (src_lst is not None and stat.S_ISDIR(src_lst.st_mode)
                         and inside_or_same(real_dir(dest_fd), os.path.join(real_dir(parent_fd), name))):
-                    fail(src_bytes, OSError(errno.EINVAL, "a folder cannot go inside itself"))
+                    job.fail(src_bytes, OSError(errno.EINVAL, "a folder cannot go inside itself"))
                 elif is_move:
-                    move_at(parent_fd, name, dest_fd, name, src_bytes, dst_bytes)
+                    job.move_at(parent_fd, name, dest_fd, name, src_bytes, dst_bytes, top=True)
                 else:
-                    copy_at(parent_fd, name, dest_fd, name, src_bytes, dst_bytes)
+                    job.copy_at(parent_fd, name, dest_fd, name, src_bytes, dst_bytes, top=True)
             finally:
-                top["armed"] = False
                 os.close(parent_fd)
-            if (len(errors), skipped) == before and top["name"] is not None and not top["merged"]:
-                created.append({"source": s, "path": to_str(os.path.join(dest_bytes, top["name"]))})
+            if job.tally() == before and job.top["name"] is not None and not job.top["merged"]:
+                created.append({"source": s, "path": to_str(os.path.join(dest_bytes, job.top["name"]))})
     except Cancelled:
-        send_error(req_id, "ECANCELED", "cancelled")
+        emit({"id": req_id, "t": "error", "code": "ECANCELED", "message": "cancelled", "copied": job.copied,
+              "skipped": job.skipped, "errors": job.errors, "kept": job.kept, "created": created})
         return
     finally:
         os.close(dest_fd)
-    emit_progress("", force=True)
-    complete(req_id, copied=copied, skipped=skipped, errors=errors, created=created)
+    job.emit_progress("", force=True)
+    (complete or send_done)(req_id, copied=job.copied, skipped=job.skipped, errors=job.errors, kept=job.kept,
+                            created=created)
 
 def xdg_data_home_bytes():
     v = os.environ.get("XDG_DATA_HOME")
@@ -1352,30 +1605,32 @@ def reserve_trash_name(info_fd, base_bytes, start=0):
             n += 1
 
 
+def trash_root_identity(files_fd, files_dir):
+    st = os.fstat(files_fd)
+    return {"files": to_str(files_dir), "dev": str(st.st_dev), "ino": str(st.st_ino)}
+
+
 def fd_path(dir_fd, name):
     return b"/proc/self/fd/%d/%s" % (dir_fd, name)
+
+
+class PartlyMoved(OSError):
+    pass
 
 
 def move_across(src_fd, src_name, dst_fd, dst_name):
     if lstat_at(dst_fd, dst_name) is not None:
         raise OSError(errno.EEXIST, os.strerror(errno.EEXIST), to_str(dst_name))
-    lst = os.lstat(src_name, dir_fd=src_fd)
-    dst = fd_path(dst_fd, dst_name)
-    if stat.S_ISLNK(lst.st_mode):
-        os.symlink(os.readlink(src_name, dir_fd=src_fd), dst_name, dir_fd=dst_fd)
-        os.unlink(src_name, dir_fd=src_fd)
-    elif stat.S_ISDIR(lst.st_mode):
-        shutil.copytree(fd_path(src_fd, src_name), dst, symlinks=True, copy_function=shutil.copy2)
-        shutil.rmtree(src_name, dir_fd=src_fd)
-    elif stat.S_ISREG(lst.st_mode):
-        src = os.open(src_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=src_fd)
-        try:
-            shutil.copy2(b"/proc/self/fd/%d" % src, dst)
-        finally:
-            os.close(src)
-        os.unlink(src_name, dir_fd=src_fd)
-    else:
-        raise OSError(errno.EXDEV, "this kind of item cannot be moved to another drive", to_str(src_name))
+    job = CopyJob(None, threading.Event(), "skip", progress=False)
+    src_path = os.path.join(real_dir(src_fd), src_name)
+    dst_path = os.path.join(real_dir(dst_fd), dst_name)
+    if job.copy_at(src_fd, src_name, dst_fd, dst_name, src_path, dst_path, "skip", moving=True,
+                   placed=(dst_name, False, False)):
+        return
+    problem = job.problem() or "it could not be moved to the other drive"
+    if lstat_at(dst_fd, dst_name) is None:
+        raise OSError(errno.EIO, problem)
+    raise PartlyMoved(errno.EIO, "only part of it was moved, the rest stayed: " + problem)
 
 
 def trash_one(src):
@@ -1384,6 +1639,8 @@ def trash_one(src):
         os.lstat(name, dir_fd=pfd)
         files_fd, info_fd, top = trash_fds_for(pfd)
         try:
+            files_dir = home_trash_dirs()[0] if top is None else os.path.join(top, volume_trash_name(), b"files")
+            identity = trash_root_identity(files_fd, files_dir)
             real_parent = real_dir(pfd)
             full = os.path.join(real_parent, name)
             path_for_info = full if top is None else os.path.relpath(full, top)
@@ -1403,7 +1660,9 @@ def trash_one(src):
                         if e.errno != errno.EXDEV:
                             raise
                         move_across(pfd, name, files_fd, candidate)
-                    return candidate
+                    return candidate, identity
+                except PartlyMoved:
+                    raise
                 except OSError as e:
                     try:
                         os.unlink(candidate + b".trashinfo", dir_fd=info_fd)
@@ -1425,8 +1684,8 @@ def op_trash(req):
     results = []
     for p in paths:
         try:
-            candidate = trash_one(to_bytes(p))
-            results.append({"path": p, "ok": True, "trashinfo": to_str(candidate)})
+            candidate, identity = trash_one(to_bytes(p))
+            results.append({"path": p, "ok": True, "trashinfo": to_str(candidate), "trash": identity})
         except OSError as e:
             results.append({"path": p, "ok": False, "message": e.strerror or str(e)})
     send_done(req_id, results=results)
@@ -1453,16 +1712,18 @@ def op_delete(req):
     files_dirs = [None]
     for p in paths:
         try:
+            left = []
             pfd, name = open_parent_safely(to_bytes(p))
             try:
                 lst = os.lstat(name, dir_fd=pfd)
-                if stat.S_ISDIR(lst.st_mode):
-                    shutil.rmtree(name, dir_fd=pfd)
-                else:
-                    os.unlink(name, dir_fd=pfd)
-                info_dir = trash_info_dir_for(pfd, files_dirs)
+                gone = remove_tree_at(pfd, name, lst, os.fstat(pfd).st_dev, to_bytes(p).rstrip(b"/"), left)
+                info_dir = trash_info_dir_for(pfd, files_dirs) if gone else None
             finally:
                 os.close(pfd)
+            if not gone:
+                results.append({"path": p, "ok": False, "message": left_message(left, "it could not be deleted"),
+                                "left": left})
+                continue
             if info_dir is not None:
                 try:
                     ifd = open_dir_safely(info_dir)
@@ -1578,17 +1839,31 @@ def restore_one(name_in_trash, files_fd, info_fd, is_home):
     return orig, None
 
 
+def restore_request(item):
+    if not isinstance(item, dict):
+        return None, None
+    name, dev, ino = item.get("name"), item.get("dev"), item.get("ino")
+    if not all(isinstance(v, str) and v for v in (name, dev, ino)):
+        return None, None
+    name = to_bytes(name)
+    if name.endswith(b".trashinfo"):
+        name = name[:-len(b".trashinfo")]
+    return name, (dev, ino)
+
+
 def op_restore(req):
     req_id = req["id"]
     items = req.get("items") or []
     results = []
     roots = list_trash_roots()
     for item in items:
-        item_bytes = to_bytes(item) if isinstance(item, str) else b""
-        if item_bytes.endswith(b".trashinfo"):
-            item_bytes = item_bytes[:-len(b".trashinfo")]
+        item_bytes, key = restore_request(item)
+        label = to_str(item_bytes) if item_bytes is not None else (item if isinstance(item, str) else "")
+        if key is None:
+            results.append({"path": label, "ok": False, "message": "the trash folder it is in is required"})
+            continue
         if not valid_leaf(item_bytes):
-            results.append({"path": item, "ok": False, "message": "not found"})
+            results.append({"path": label, "ok": False, "message": "not found"})
             continue
         found = False
         for index, (files_dir, info_dir) in enumerate(roots):
@@ -1597,23 +1872,27 @@ def op_restore(req):
             except OSError:
                 continue
             try:
-                if lstat_at(info_fd, item_bytes + b".trashinfo") is None:
+                st = os.fstat(files_fd)
+                if (str(st.st_dev), str(st.st_ino)) != key:
                     continue
                 found = True
+                if lstat_at(info_fd, item_bytes + b".trashinfo") is None:
+                    results.append({"path": label, "ok": False, "message": "not found"})
+                    break
                 try:
                     orig, problem = restore_one(item_bytes, files_fd, info_fd, index == 0)
                     if problem:
-                        results.append({"path": item, "ok": False, "message": problem})
+                        results.append({"path": label, "ok": False, "message": problem})
                     else:
                         results.append({"path": to_str(orig), "ok": True})
                 except OSError as e:
-                    results.append({"path": item, "ok": False, "message": e.strerror or str(e)})
+                    results.append({"path": label, "ok": False, "message": e.strerror or str(e)})
                 break
             finally:
                 os.close(files_fd)
                 os.close(info_fd)
         if not found:
-            results.append({"path": item, "ok": False, "message": "not found"})
+            results.append({"path": label, "ok": False, "message": "that trash folder is not available"})
     send_done(req_id, results=results)
 
 
@@ -1627,12 +1906,14 @@ def op_trashinfo(req):
     items = []
     count = 0
     total_bytes = 0
+    identities = []
     for index, (files_dir, info_dir) in enumerate(roots):
         try:
             files_fd, info_fd = trash_root_fds(index, files_dir, info_dir)
         except OSError:
             continue
         try:
+            identities.append(trash_root_identity(files_fd, files_dir))
             try:
                 names = os.listdir(fd_path(info_fd, b"."))
             except OSError:
@@ -1669,7 +1950,7 @@ def op_trashinfo(req):
             os.close(files_fd)
             os.close(info_fd)
     watch_dirs = [to_str(info_dir) for _, info_dir in roots]
-    msg = {"id": req_id, "t": "trash", "count": count, "bytes": total_bytes, "infoDirs": watch_dirs}
+    msg = {"id": req_id, "t": "trash", "count": count, "bytes": total_bytes, "infoDirs": watch_dirs, "roots": identities}
     if want_items:
         msg["items"] = items
     emit(msg)
@@ -1691,20 +1972,34 @@ def open_dir_chain(base, names):
         os.close(fd)
         raise
 
-def empty_dir_fd(fd):
-    for name in os.listdir(fd):
+def empty_trash_root(files_fd, info_fd, files_shown, failed):
+    files_dev = os.fstat(files_fd).st_dev
+    left = 0
+    for name in sorted(os.fsencode(n) for n in os.listdir(files_fd)):
+        shown = os.path.join(files_shown, name)
+        lst = lstat_at(files_fd, name)
+        if lst is None:
+            continue
+        notes = []
+        if not remove_tree_at(files_fd, name, lst, files_dev, shown, notes):
+            left += 1
+            if len(failed) < LEFT_LIMIT:
+                failed.append({"path": to_str(shown), "message": left_message(notes, "it could not be removed")})
+    for name in os.listdir(info_fd):
+        name = os.fsencode(name)
+        stem = name[:-len(b".trashinfo")] if name.endswith(b".trashinfo") else None
+        if stem and lstat_at(files_fd, stem) is not None:
+            continue
         try:
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISDIR(st.st_mode):
-                shutil.rmtree(name, dir_fd=fd)
-            else:
-                os.unlink(name, dir_fd=fd)
+            os.unlink(name, dir_fd=info_fd)
         except OSError:
-            pass
+            continue
+    return left
+
 
 def trash_dir_chains():
     home_files, home_info = home_trash_dirs()
-    chains = [(home_files, []), (home_info, [])]
+    chains = [(home_files, [], home_info, [], home_files)]
     seen = {os.path.dirname(home_files)}
     for mnt in volume_mounts():
         cand = os.path.join(mnt, volume_trash_name())
@@ -1712,22 +2007,34 @@ def trash_dir_chains():
             continue
         seen.add(cand)
         if checked_volume_trash(mnt):
-            chains.append((mnt, [volume_trash_name(), b"files"]))
-            chains.append((mnt, [volume_trash_name(), b"info"]))
+            chains.append((mnt, [volume_trash_name(), b"files"], mnt, [volume_trash_name(), b"info"],
+                           os.path.join(cand, b"files")))
     return chains
 
 def op_emptytrash(req):
     req_id = req["id"]
-    for base, names in trash_dir_chains():
+    failed = []
+    left = 0
+    for files_base, files_names, info_base, info_names, shown in trash_dir_chains():
         try:
-            fd = open_dir_chain(base, names)
+            files_fd = open_dir_chain(files_base, files_names)
         except OSError:
             continue
         try:
-            empty_dir_fd(fd)
+            info_fd = open_dir_chain(info_base, info_names)
+        except OSError:
+            os.close(files_fd)
+            continue
+        try:
+            left += empty_trash_root(files_fd, info_fd, shown, failed)
+        except OSError as e:
+            left += 1
+            if len(failed) < LEFT_LIMIT:
+                failed.append({"path": to_str(shown), "message": e.strerror or str(e)})
         finally:
-            os.close(fd)
-    send_done(req_id)
+            os.close(files_fd)
+            os.close(info_fd)
+    send_done(req_id, left=left, failed=failed)
 
 def op_mkdir(req):
     req_id = req["id"]
@@ -1785,23 +2092,6 @@ def op_rename(req):
     except OSError as e:
         send_error(req_id, errno_code(e), e.strerror or str(e), path)
 
-def walk_targets(path_bytes, recursive, apply):
-    pfd, name = open_parent_safely(path_bytes.rstrip(b"/") or b"/")
-    try:
-        apply(pfd, name)
-        if not recursive:
-            return
-        try:
-            if not stat.S_ISDIR(os.lstat(name, dir_fd=pfd).st_mode):
-                return
-        except OSError:
-            return
-        for _, dirnames, filenames, dirfd in os.fwalk(name, dir_fd=pfd, follow_symlinks=False):
-            for child in dirnames + filenames:
-                apply(dirfd, child)
-    finally:
-        os.close(pfd)
-
 def account_names():
     try:
         return sorted(set(p.pw_name for p in pwd.getpwall()))
@@ -1838,6 +2128,108 @@ def op_identity(req):
     emit(reply)
     send_done(req_id)
 
+def held_for_change(req_id, req, path):
+    token = req.get("pin")
+    if not isinstance(token, str):
+        send_error(req_id, "EINVAL", "a change needs the item Properties holds", path)
+        return None, None
+    item_fd, shown = take_pin(token)
+    if item_fd is None:
+        send_error(req_id, "ESTALE", "Properties no longer holds this item, open it again", path)
+        return None, None
+    return item_fd, shown
+
+
+def still_leads_to(path_bytes, shown):
+    parent_fd, name = open_parent_safely(path_bytes)
+    try:
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    finally:
+        os.close(parent_fd)
+    return (current.st_dev, current.st_ino) == (shown.st_dev, shown.st_ino)
+
+
+LINK_REFUSED = "a link is not changed here, open its target instead"
+SKIPPED_LISTED = 20
+
+
+class TreeRun:
+    def __init__(self, path):
+        self.top = to_bytes(path).rstrip(b"/") or b"/"
+        self.at = self.top
+        self.changed = 0
+        self.skipped = []
+
+    def reply(self, req_id, path):
+        send_done(req_id, path=path, changed=self.changed, skipped=len(self.skipped),
+                  skippedPaths=[to_str(p) for p in self.skipped[:SKIPPED_LISTED]])
+
+    def failed(self, req_id, path, e):
+        emit({"id": req_id, "t": "error", "code": errno_code(e), "message": e.strerror or str(e),
+              "path": path, "changed": self.changed, "failed": to_str(self.at)})
+
+
+def open_listing(fd):
+    listing_fd = os.open("/proc/self/fd/%d" % fd, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        return listing_fd, [os.fsencode(name) for name in os.listdir(listing_fd)]
+    except BaseException:
+        os.close(listing_fd)
+        raise
+
+
+def walk_held(item_fd, run, visit, leave=None):
+    top = os.fstat(item_fd)
+    seen = {(top.st_dev, top.st_ino)}
+    try:
+        listing_fd, names = open_listing(item_fd)
+    except PermissionError:
+        run.skipped.append(run.top)
+        return
+    stack = [(run.top, listing_fd, iter(names), None)]
+    try:
+        while stack:
+            folder, folder_fd, names, shown = stack[-1]
+            name = next(names, None)
+            if name is None:
+                stack.pop()
+                try:
+                    if leave is not None and shown is not None:
+                        run.at = folder
+                        leave(folder_fd, shown)
+                finally:
+                    os.close(folder_fd)
+                continue
+            run.at = os.path.join(folder, name)
+            try:
+                fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=folder_fd)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                run.skipped.append(folder)
+                stack[-1] = (folder, folder_fd, iter(()), shown)
+                continue
+            try:
+                st = os.fstat(fd)
+                visit(folder_fd, name, fd, st)
+                if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) in seen:
+                    continue
+                seen.add((st.st_dev, st.st_ino))
+                try:
+                    child_fd, child_names = open_listing(fd)
+                except PermissionError:
+                    run.skipped.append(run.at)
+                    if leave is not None:
+                        leave(fd, st)
+                    continue
+                stack.append((run.at, child_fd, iter(child_names), st))
+            finally:
+                os.close(fd)
+    finally:
+        for frame in stack:
+            os.close(frame[1])
+
+
 def op_chmod(req):
     req_id = req["id"]
     path = req.get("path")
@@ -1846,30 +2238,76 @@ def op_chmod(req):
     if not isinstance(path, str) or not isinstance(add, int) or not isinstance(drop, int):
         send_error(req_id, "EINVAL", "path, set and clear required")
         return
+    restore = req.get("restore") is True
+    recursive = bool(req.get("recursive"))
+    if restore and recursive:
+        send_error(req_id, "EINVAL", "bits are put back on the item itself only", path)
+        return
     mask = 0o7777
     add &= mask
     drop &= mask
-    changed = [0]
+    folder_add = add & 0o3777
+    file_add = add & 0o777
+    run = TreeRun(path)
 
-    def apply(dir_fd, name):
-        fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
-        try:
-            lst = os.fstat(fd)
-            if stat.S_ISLNK(lst.st_mode):
-                return
-            current = stat.S_IMODE(lst.st_mode)
-            updated = (current | add) & ~drop & mask
-            if updated != current:
-                os.chmod("/proc/self/fd/%d" % fd, updated)
-                changed[0] += 1
-        finally:
-            os.close(fd)
+    def write(fd, before, after):
+        if after != before:
+            os.chmod("/proc/self/fd/%d" % fd, after)
 
+    def visit(folder_fd, name, fd, st):
+        if stat.S_ISLNK(st.st_mode):
+            return
+        before = stat.S_IMODE(st.st_mode)
+        if stat.S_ISDIR(st.st_mode):
+            after = before | folder_add
+        else:
+            after = (before | file_add) & ~drop & mask
+        write(fd, before, after)
+        if after != before:
+            run.changed += 1
+
+    def settle(fd, shown, bits):
+        current = stat.S_IMODE(os.fstat(fd).st_mode)
+        after = (current | bits) & ~drop & mask
+        write(fd, current, after)
+        if after != current and current == stat.S_IMODE(shown.st_mode):
+            run.changed += 1
+
+    item_fd, shown = held_for_change(req_id, req, path)
+    if item_fd is None:
+        return
     try:
-        walk_targets(to_bytes(path), bool(req.get("recursive")), apply)
-        send_done(req_id, path=path, changed=changed[0])
-    except OSError as e:
-        send_error(req_id, errno_code(e), e.strerror or str(e), path)
+        try:
+            held = os.fstat(item_fd)
+            if stat.S_ISLNK(held.st_mode):
+                send_error(req_id, "EINVAL", LINK_REFUSED, path)
+                return
+            if not restore and not still_leads_to(to_bytes(path), shown):
+                send_error(req_id, "ESTALE", "the item changed since Properties showed it", path)
+                return
+            if not restore and stat.S_IMODE(held.st_mode) != stat.S_IMODE(shown.st_mode):
+                send_error(req_id, "ESTALE", "the permissions changed since Properties showed them", path)
+                return
+            if not recursive or not stat.S_ISDIR(held.st_mode):
+                settle(item_fd, held, add)
+                run.reply(req_id, path)
+                return
+        except OSError as e:
+            send_error(req_id, errno_code(e), e.strerror or str(e), path)
+            return
+        try:
+            before = stat.S_IMODE(held.st_mode)
+            write(item_fd, before, before | add)
+            if before | add != before:
+                run.changed += 1
+            walk_held(item_fd, run, visit, lambda fd, st: settle(fd, st, folder_add))
+            run.at = run.top
+            settle(item_fd, held, add)
+            run.reply(req_id, path)
+        except OSError as e:
+            run.failed(req_id, path, e)
+    finally:
+        os.close(item_fd)
 
 def lookup_owner(name):
     if isinstance(name, int):
@@ -1934,6 +2372,51 @@ def op_unpin(req):
     send_done(req["id"])
 
 
+class UncontrolledFolder(OSError):
+    folder = None
+
+
+def open_folder_path(st):
+    for name in os.listdir(b"/proc/self/fd"):
+        try:
+            target = os.readlink(b"/proc/self/fd/" + name)
+            found = os.stat(target, follow_symlinks=False)
+        except OSError:
+            continue
+        if target.startswith(b"/") and (found.st_dev, found.st_ino) == (st.st_dev, st.st_ino):
+            return target
+    return None
+
+
+def controlled_folders(path):
+    def check(st):
+        if not folder_we_control(st):
+            error = UncontrolledFolder(errno.EPERM, "a folder in this path can be changed by others", path)
+            error.folder = open_folder_path(st)
+            raise error
+    return check
+
+
+def op_guard(req):
+    req_id = req["id"]
+    path = req.get("path")
+    if not isinstance(path, str):
+        send_error(req_id, "EINVAL", "path required")
+        return
+    path_bytes = to_bytes(path)
+    folder = None
+    try:
+        parent_fd, _ = open_parent_safely(path_bytes, check=controlled_folders(path))
+        os.close(parent_fd)
+    except UncontrolledFolder as e:
+        folder = to_str(e.folder or os.path.dirname(path_bytes.rstrip(b"/")) or b"/")
+    except OSError as e:
+        send_error(req_id, errno_code(e), e.strerror or str(e), path)
+        return
+    emit({"id": req_id, "t": "guard", "folder": folder})
+    send_done(req_id)
+
+
 class AuthFailure(Exception):
     def __init__(self, message):
         Exception.__init__(self, message)
@@ -1978,10 +2461,7 @@ def op_chown(req):
             if not isinstance(req.get("pin"), str):
                 send_error(req_id, "EINVAL", "a change that needs authentication needs the item Properties holds", path)
                 return
-            def own_folders(st):
-                if not folder_we_control(st):
-                    raise OSError(errno.EPERM, "a folder in this path can be changed by others", path)
-            parent_fd, name = open_parent_safely(to_bytes(path), check=own_folders)
+            parent_fd, name = open_parent_safely(to_bytes(path), check=controlled_folders(path))
             try:
                 current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             finally:
@@ -1991,6 +2471,9 @@ def op_chown(req):
                 send_error(req_id, "ESTALE", "Properties no longer holds this item, open it again", path)
                 return
             try:
+                if stat.S_ISLNK(shown.st_mode):
+                    send_error(req_id, "EINVAL", LINK_REFUSED, path)
+                    return
                 if (current.st_dev, current.st_ino, current.st_uid, current.st_gid) != (
                         shown.st_dev, shown.st_ino, shown.st_uid, shown.st_gid):
                     send_error(req_id, "ESTALE", "the item changed since Properties showed it", path)
@@ -2012,14 +2495,34 @@ def op_chown(req):
             finally:
                 os.close(item_fd)
             return
-        changed = [0]
+        item_fd, shown = held_for_change(req_id, req, path)
+        if item_fd is None:
+            return
+        try:
+            if not still_leads_to(to_bytes(path), shown):
+                send_error(req_id, "ESTALE", "the item changed since Properties showed it", path)
+                return
+            held = os.fstat(item_fd)
+            if stat.S_ISLNK(held.st_mode):
+                send_error(req_id, "EINVAL", LINK_REFUSED, path)
+                return
+            run = TreeRun(path)
 
-        def apply(dir_fd, name):
-            os.chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
-            changed[0] += 1
+            def visit(folder_fd, name, fd, st):
+                os.chown("/proc/self/fd/%d" % fd, uid, gid)
+                run.changed += 1
 
-        walk_targets(to_bytes(path), bool(req.get("recursive")), apply)
-        send_done(req_id, path=path, changed=changed[0])
+            os.chown("/proc/self/fd/%d" % item_fd, uid, gid)
+            run.changed += 1
+            if req.get("recursive") and stat.S_ISDIR(held.st_mode):
+                try:
+                    walk_held(item_fd, run, visit)
+                except OSError as e:
+                    run.failed(req_id, path, e)
+                    return
+            run.reply(req_id, path)
+        finally:
+            os.close(item_fd)
     except OSError as e:
         send_error(req_id, errno_code(e), e.strerror or str(e), path)
 
@@ -2097,133 +2600,6 @@ def op_setopener(req):
         return
     send_done(req_id, mime=mime, handler=handler)
 
-_DESKTOP_DIRS = None
-_DETACHED = []
-
-
-def desktop_search_dirs():
-    global _DESKTOP_DIRS
-    if _DESKTOP_DIRS is None:
-        dirs = []
-        data_home = os.environ.get("XDG_DATA_HOME")
-        if data_home:
-            dirs.append(data_home)
-        else:
-            dirs.append(os.path.join(os.path.expanduser("~"), ".local", "share"))
-        for base in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(os.pathsep):
-            if base:
-                dirs.append(base)
-        _DESKTOP_DIRS = dirs
-    return _DESKTOP_DIRS
-
-
-def find_desktop_file(desktop_id):
-    for base in desktop_search_dirs():
-        candidate = os.path.join(base, "applications", desktop_id)
-        if os.path.isfile(candidate):
-            return candidate
-    return ""
-
-
-def parse_desktop_exec(path):
-    # The last Exec= line wins, per the desktop file spec.
-    exec_line = ""
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if line.startswith("Exec="):
-                    exec_line = line[len("Exec="):].strip()
-    except OSError:
-        return ""
-    # A leading URL (e.g. "c://") is not part of the command.
-    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", exec_line):
-        exec_line = exec_line.split("://", 1)[1].lstrip()
-    return exec_line
-
-
-def reap_detached():
-    alive = []
-    for proc in _DETACHED:
-        if proc.poll() is None:
-            alive.append(proc)
-    _DETACHED[:] = alive
-
-
-def op_openfiles(req):
-    """Launch the default application once for a whole selection.
-
-    `gio open p1 p2 ...` spawns the app once per file (stacked windows);
-    this resolves the default app for the first file, expands its desktop
-    Exec line for a multi-file launch, and starts it a single time, the way
-    Nautilus does.
-    """
-    req_id = req["id"]
-    paths = req.get("paths")
-    if not isinstance(paths, list) or not paths:
-        send_error(req_id, "EINVAL", "a list of absolute paths is required")
-        return
-    clean = []
-    for p in paths:
-        if isinstance(p, str) and os.path.isabs(p) and os.path.isfile(p):
-            clean.append(p)
-    if not clean:
-        send_error(req_id, "ENOENT", "no regular files to open")
-        return
-    mime = gio_content_type(clean[0])
-    if not mime:
-        mime = mimetypes.guess_type(os.path.basename(clean[0]))[0] or ""
-    handler = gio_default_app(mime) if mime else ""
-    if not handler:
-        send_error(req_id, "ENOENT", "no default application for " + (mime or clean[0]))
-        return
-    desktop = find_desktop_file(handler)
-    if not desktop:
-        send_error(req_id, "ENOENT", "desktop file not found: " + handler)
-        return
-    exec_line = parse_desktop_exec(desktop)
-    if not exec_line:
-        send_error(req_id, "EINTERNAL", "no Exec line in " + handler)
-        return
-    uris = ["file://" + urllib.parse.quote(p, safe="/") for p in clean]
-    app_class = handler[:-len(".desktop")].lower()
-    line = exec_line.replace("%%", "\x00")
-    if "%U" in line:
-        # %U takes the first URI; the remaining URIs are appended after it.
-        idx = line.index("%U")
-        line = line[:idx] + shlex.quote(uris[0]) + line[idx + 2:]
-        argv = shlex.split(line)
-        argv.extend(uris[1:])
-    else:
-        for code, value in (
-            ("F", " ".join(shlex.quote(p) for p in clean)),
-            ("f", shlex.quote(clean[0])),
-            ("u", uris[0]),
-            ("c", app_class),
-        ):
-            line = line.replace("%" + code, value)
-        argv = shlex.split(line)
-    for j in range(len(argv)):
-        argv[j] = argv[j].replace("\x00", "%")
-    if not argv:
-        send_error(req_id, "EINTERNAL", "empty command in " + handler)
-        return
-    try:
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-            start_new_session=True,
-            env=trusted_env())
-    except (OSError, ValueError) as e:
-        send_error(req_id, errno_code(e) if isinstance(e, OSError) else "EINTERNAL",
-                   str(e) or "launch failed")
-        return
-    reap_detached()
-    _DETACHED.append(proc)
-    send_done(req_id, opened=len(clean))
 def op_symlink(req):
     req_id = req["id"]
     target = req.get("target")
@@ -2232,7 +2608,11 @@ def op_symlink(req):
         send_error(req_id, "EINVAL", "target and path required")
         return
     try:
-        os.symlink(to_bytes(target), to_bytes(path))
+        pfd, name = open_parent_safely(to_bytes(path))
+        try:
+            os.symlink(to_bytes(target), name, dir_fd=pfd)
+        finally:
+            os.close(pfd)
         send_done(req_id, path=path)
     except OSError as e:
         send_error(req_id, errno_code(e), e.strerror or str(e), path)
@@ -2400,7 +2780,8 @@ def prune_audio_previews(folder, keep):
 
 def run_media(argv, pass_fds, cancel_event, timeout, limit=65536):
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            env=trusted_env(), close_fds=True, pass_fds=tuple(pass_fds), start_new_session=True)
+                            env=trusted_env(), close_fds=True, pass_fds=tuple(pass_fds), start_new_session=True,
+                            preexec_fn=orphan_guard())
     try:
         os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
     except OSError:
@@ -2525,10 +2906,68 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PIXEL_CHUNKS = frozenset([b"IHDR", b"PLTE", b"tRNS", b"IDAT", b"IEND", b"gAMA", b"sRGB", b"cHRM", b"sBIT"])
 THUMB_TEXT_LIMIT = 16384
 THUMB_MAX_SIDE = max(size for _, size in THUMB_BUCKETS)
+PREVIEW_SIDES = {"preview-2048": 2048, "preview-4096": 4096, "preview-7680": 7680}
+PREVIEW_KEEP = 500
+PREVIEW_CACHE_BYTES = 2 << 30
+PREVIEW_TIMEOUT = 90.0
+PNG_SMALL_CHUNK = 65536
 
 def thumb_root():
     base = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
     return os.path.join(base, "thumbnails")
+
+def preview_root():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+    return os.path.join(base, "omafile", "previews")
+
+def png_read_limit(side):
+    return side * side * 8 + (1 << 20)
+
+def thumb_place(root, bucket):
+    if bucket in PREVIEW_SIDES:
+        side = PREVIEW_SIDES[bucket]
+        return os.path.join(preview_root(), str(side)), side, png_read_limit(side)
+    return os.path.join(root, bucket), THUMB_BUCKET_SIZES[bucket], THUMB_MAX_READ
+
+def prune_previews(root, keep=PREVIEW_KEEP, budget=PREVIEW_CACHE_BYTES):
+    files = []
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return
+    for entry in entries:
+        path = os.path.join(root, entry)
+        if entry.endswith(".png"):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        if entry not in [str(side) for side in PREVIEW_SIDES.values()]:
+            continue
+        try:
+            names = os.listdir(path)
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".png") or name.startswith("."):
+                continue
+            try:
+                st = os.lstat(os.path.join(path, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                files.append((st.st_mtime, st.st_size, os.path.join(path, name)))
+    files.sort(reverse=True)
+    total = 0
+    for index, (_, size, path) in enumerate(files):
+        total += size
+        if index < keep and total <= budget:
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 def thumb_uri(path_bytes):
     return "file://" + urllib.parse.quote(path_bytes, safe=THUMB_URI_SAFE)
@@ -2696,9 +3135,38 @@ def png_chunks(data):
             return chunks
     return None
 
+def png_scan(f, max_read):
+    size = os.fstat(f.fileno()).st_size
+    if size > max_read or f.read(8) != PNG_MAGIC:
+        return None
+    chunks = []
+    pos = 8
+    while pos + 12 <= size:
+        f.seek(pos)
+        header = f.read(8)
+        if len(header) != 8:
+            return None
+        length, kind = struct.unpack(">I4s", header)
+        end = pos + 12 + length
+        if end > size:
+            return None
+        if kind == b"tEXt" and length > THUMB_TEXT_LIMIT:
+            return None
+        body = b""
+        if kind != b"IDAT" and length <= PNG_SMALL_CHUNK:
+            body = f.read(length)
+            if len(body) != length:
+                return None
+        chunks.append((kind, body, pos + 8, length))
+        pos = end
+        if kind == b"IEND":
+            return chunks
+    return None
+
 def png_text(chunks):
     out = {}
-    for kind, body in chunks:
+    for chunk in chunks:
+        kind, body = chunk[0], chunk[1]
         if kind == b"tEXt" and b"\0" in body:
             key, value = body.split(b"\0", 1)
             out[key.decode("latin-1")] = value.decode("latin-1")
@@ -2714,7 +3182,8 @@ def safe_thumb(chunks, max_side=THUMB_MAX_SIDE):
     if size is None or not (0 < size[0] <= max_side and 0 < size[1] <= max_side):
         return False
     text = 0
-    for kind, body in chunks:
+    for chunk in chunks:
+        kind, body = chunk[0], chunk[1]
         if kind == b"tEXt":
             text += len(body)
         elif kind not in PIXEL_CHUNKS:
@@ -2733,15 +3202,13 @@ def blank_png():
     pixels = zlib.compress(b"\x00\x00\x00\x00\x00")
     return [(b"IHDR", header), (b"IDAT", pixels), (b"IEND", b"")]
 
-def thumb_matches(path, uri, mtime):
+def thumb_matches(path, uri, mtime, max_side=THUMB_MAX_SIDE, max_read=THUMB_MAX_READ):
     try:
-        if os.path.getsize(path) > THUMB_MAX_READ:
-            return False
-        with open(path, "rb") as f:
-            chunks = png_chunks(f.read())
+        with open(path, "rb", buffering=1 << 16) as f:
+            chunks = png_scan(f, max_read)
     except OSError:
         return False
-    if not chunks or not safe_thumb(chunks):
+    if not chunks or not safe_thumb(chunks, max_side):
         return False
     meta = png_text(chunks)
     if meta.get("Thumb::URI") != uri:
@@ -2752,6 +3219,16 @@ def thumb_matches(path, uri, mtime):
         return False
 
 def find_thumb(root, name, uri, mtime, bucket):
+    if bucket in PREVIEW_SIDES:
+        folder, side, limit = thumb_place(root, bucket)
+        candidate = os.path.join(folder, name)
+        if not thumb_matches(candidate, uri, mtime, side, limit):
+            return None
+        try:
+            os.utime(candidate)
+        except OSError:
+            pass
+        return candidate
     start = [b for b, _ in THUMB_BUCKETS].index(bucket)
     for folder, _ in THUMB_BUCKETS[start:]:
         candidate = os.path.join(root, folder, name)
@@ -2794,6 +3271,47 @@ def write_png(path, chunks, fields):
             pass
         raise
 
+def copy_png_chunk(out, src, kind, body, offset, length):
+    out.write(struct.pack(">I", length) + kind)
+    crc = zlib.crc32(kind)
+    if len(body) == length:
+        out.write(body)
+        crc = zlib.crc32(body, crc)
+    else:
+        src.seek(offset)
+        left = length
+        while left > 0:
+            piece = src.read(min(left, 1 << 20))
+            if not piece:
+                raise OSError(errno.EIO, "the thumbnail ended early")
+            out.write(piece)
+            crc = zlib.crc32(piece, crc)
+            left -= len(piece)
+    out.write(struct.pack(">I", crc & 0xffffffff))
+
+def write_png_from(path, src, chunks, fields):
+    folder = os.path.dirname(path)
+    private_makedirs(folder)
+    kept = [c for c in chunks if c[0] in PIXEL_CHUNKS]
+    text = []
+    for k, v in fields.items():
+        body = k.encode("latin-1") + b"\0" + v.encode("latin-1", errors="replace")
+        text.append((b"tEXt", body, 0, len(body)))
+    fd, tmp = tempfile.mkstemp(prefix=".omafile-", suffix=".png", dir=folder)
+    try:
+        with os.fdopen(fd, "wb", buffering=1 << 20) as out:
+            out.write(PNG_MAGIC)
+            for kind, body, offset, length in kept[:1] + text + kept[1:]:
+                copy_png_chunk(out, src, kind, body, offset, length)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
 def expand_thumb_command(command, path, uri, out, size):
     try:
         args = shlex.split(command)
@@ -2814,18 +3332,19 @@ def expand_thumb_command(command, path, uri, out, size):
         result.append("".join(piece))
     return result
 
-def run_thumbnailer(args, cancel_event):
+def run_thumbnailer(args, cancel_event, timeout=THUMB_TIMEOUT):
     try:
         program = thumbnail_program(args[0])
         proc = subprocess.Popen([program] + args[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, env=trusted_env(), start_new_session=True)
+                                stderr=subprocess.DEVNULL, env=trusted_env(), start_new_session=True,
+                                preexec_fn=orphan_guard())
     except OSError:
         return "failed"
     try:
         os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
     except OSError:
         pass
-    deadline = time.monotonic() + THUMB_TIMEOUT
+    deadline = time.monotonic() + timeout
     while True:
         try:
             code = proc.wait(timeout=0.2)
@@ -2846,8 +3365,7 @@ def acquire_thumb_worker(cancel_event):
     return False
 
 def generate_thumb(root, name, src, uri, st, bucket, command, mime, cancel_event):
-    size = THUMB_BUCKET_SIZES[bucket]
-    folder = os.path.join(root, bucket)
+    folder, size, max_read = thumb_place(root, bucket)
     private_makedirs(folder)
     fd, out = tempfile.mkstemp(prefix=".omafile-", suffix=".png", dir=folder)
     os.close(fd)
@@ -2855,20 +3373,22 @@ def generate_thumb(root, name, src, uri, st, bucket, command, mime, cancel_event
         args = expand_thumb_command(command, to_str(src), uri, out, size)
         if not args:
             return "failed"
-        status = run_thumbnailer(args, cancel_event)
+        status = run_thumbnailer(args, cancel_event, PREVIEW_TIMEOUT if bucket in PREVIEW_SIDES else THUMB_TIMEOUT)
         if status != "ok":
             return status
-        try:
-            with open(out, "rb") as f:
-                chunks = png_chunks(f.read(THUMB_MAX_READ))
-        except OSError:
-            chunks = None
-        if not chunks or png_size(chunks) is None or max(png_size(chunks)) > THUMB_MAX_SIDE:
-            return "failed"
         fields = {"Thumb::URI": uri, "Thumb::MTime": str(int(st.st_mtime)),
                   "Thumb::Size": str(st.st_size), "Thumb::Mimetype": mime,
                   "Software": "Omafile " + VERSION}
-        write_png(os.path.join(folder, name), chunks, fields)
+        try:
+            with open(out, "rb", buffering=1 << 16) as f:
+                chunks = png_scan(f, max_read)
+                if not chunks or png_size(chunks) is None or max(png_size(chunks)) > size:
+                    return "failed"
+                write_png_from(os.path.join(folder, name), f, chunks, fields)
+        except FileNotFoundError:
+            return "failed"
+        if bucket in PREVIEW_SIDES:
+            prune_previews(preview_root())
         return "ok"
     finally:
         try:
@@ -2880,7 +3400,7 @@ def op_thumb(req, cancel_event):
     req_id = req["id"]
     path = req.get("path")
     bucket = req.get("size")
-    if bucket not in THUMB_BUCKET_SIZES:
+    if bucket not in THUMB_BUCKET_SIZES and bucket not in PREVIEW_SIDES:
         bucket = "large"
     if not isinstance(path, str) or not path.startswith("/"):
         send_error(req_id, "EINVAL", "absolute path required")
@@ -2896,7 +3416,7 @@ def op_thumb(req, cancel_event):
         return
     root = thumb_root()
     real = os.path.realpath(src)
-    if real.startswith(to_bytes(root) + b"/"):
+    if real.startswith(to_bytes(root) + b"/") or real.startswith(to_bytes(preview_root()) + b"/"):
         send_error(req_id, "EUNSUPPORTED", "file is inside the thumbnail cache", path)
         return
     uri = thumb_uri(src)
@@ -2929,7 +3449,7 @@ def op_thumb(req, cancel_event):
                 if status == "cancelled":
                     send_error(req_id, "ECANCELED", "cancelled")
                     return
-                if status == "failed":
+                if status == "failed" and bucket not in PREVIEW_SIDES:
                     try:
                         marker = os.path.join(root, "fail", "omafile-" + VERSION, name)
                         write_png(marker, blank_png(), {"Thumb::URI": uri, "Thumb::MTime": str(mtime),
@@ -2939,7 +3459,7 @@ def op_thumb(req, cancel_event):
                 if status != "ok":
                     send_error(req_id, "EUNSUPPORTED", "thumbnailer " + status, path)
                     return
-                found = os.path.join(root, bucket, name)
+                found = os.path.join(thumb_place(root, bucket)[0], name)
     emit({"id": req_id, "t": "thumb", "thumb": found})
     send_done(req_id)
 
@@ -3145,6 +3665,10 @@ def trusted_node(st):
     return st.st_uid == 0 and not (st.st_mode & UNSAFE_WRITE_BITS)
 
 
+def folder_we_control(st):
+    return st.st_uid in (0, os.geteuid()) and not (st.st_mode & UNSAFE_WRITE_BITS and not st.st_mode & stat.S_ISVTX)
+
+
 def trusted_directory_chain(directory):
     current = os.path.abspath(directory)
     while True:
@@ -3250,7 +3774,8 @@ def run_trusted(name, args, stdin_text=None, timeout=30, limit=MAX_CAPTURE_BYTES
             env=env,
             shell=False,
             close_fds=True,
-            start_new_session=True)
+            start_new_session=True,
+            preexec_fn=None if elevated else orphan_guard())
 
     stopped = [False]
     if elevated:
@@ -3594,6 +4119,9 @@ def forget_recent(history, paths):
         try:
             with os.fdopen(fd, "wb") as out:
                 out.write(data)
+                out.flush()
+                os.fchmod(out.fileno(), stat.S_IMODE(before.st_mode))
+                os.fsync(out.fileno())
             if version(os.lstat(history)) != version(before):
                 raise ValueError("Recent history changed; try again")
             os.replace(pending, history)
@@ -3823,13 +4351,15 @@ def clip_types():
         return None
     return listed.decode("utf-8", "replace").split()
 
-def unique_child(dest, stem, ext):
-    candidate = os.path.join(dest, "%s.%s" % (stem, ext))
-    n = 2
-    while os.path.lexists(candidate):
-        candidate = os.path.join(dest, "%s %d.%s" % (stem, n, ext))
-        n += 1
-    return candidate
+def create_unique_at(dir_fd, stem, ext):
+    n = 1
+    while True:
+        name = "%s.%s" % (stem, ext) if n == 1 else "%s %d.%s" % (stem, n, ext)
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dir_fd)
+            return fd, name
+        except FileExistsError:
+            n += 1
 
 def op_clipimage(req):
     req_id = req["id"]
@@ -3838,21 +4368,36 @@ def op_clipimage(req):
     if not isinstance(dest, str) or mime not in CLIP_IMAGE_EXT:
         send_error(req_id, "EINVAL", "dest and an image type are required")
         return
-    if not os.path.isdir(to_bytes(dest)):
-        send_error(req_id, "ENOTDIR", "dest is not a directory", dest)
-        return
-    data = wl_paste(["--type", mime], limit=256 * 1024 * 1024)
-    if not data:
-        send_error(req_id, "ENOENT", "the clipboard has no image")
-        return
-    target = unique_child(dest, "Pasted image", CLIP_IMAGE_EXT[mime])
     try:
-        fd = os.open(to_bytes(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
+        dest_fd = open_dir_safely(to_bytes(dest))
     except OSError as e:
-        send_error(req_id, errno_code(e), e.strerror or str(e), target)
+        send_error(req_id, errno_code(e), e.strerror or str(e), dest)
         return
+    try:
+        data = wl_paste(["--type", mime], limit=256 * 1024 * 1024)
+        if not data:
+            send_error(req_id, "ENOENT", "the clipboard has no image")
+            return
+        target = dest
+        try:
+            fd, name = create_unique_at(dest_fd, "Pasted image", CLIP_IMAGE_EXT[mime])
+            target = os.path.join(dest, name)
+            written = False
+            try:
+                write_all(fd, data)
+                written = True
+            finally:
+                os.close(fd)
+                if not written:
+                    try:
+                        os.unlink(name, dir_fd=dest_fd)
+                    except OSError:
+                        pass
+        except OSError as e:
+            send_error(req_id, errno_code(e), e.strerror or str(e), target)
+            return
+    finally:
+        os.close(dest_fd)
     emit({"id": req_id, "t": "clipimage", "path": target})
     send_done(req_id)
 
@@ -3945,11 +4490,33 @@ def op_cliptext(req):
     if mime is None:
         send_done(req_id, text="")
         return
-    data = wl_paste(["--no-newline", "--type", mime], limit=CLIP_TEXT_LIMIT)
+    try:
+        limit = max(1, min(int(req.get("limit") or CLIP_TEXT_LIMIT), EDIT_LIMIT))
+    except (TypeError, ValueError):
+        limit = CLIP_TEXT_LIMIT
+    data = wl_paste(["--no-newline", "--type", mime], limit=limit)
     if data is None:
         send_error(req_id, "E2BIG", "the copied text is too long to paste here")
         return
     send_done(req_id, text=data.decode("utf-8", "replace"))
+
+
+WL_COPY_SENSITIVE = {}
+
+
+def copy_sensitive_text(text):
+    program = trusted_program("wl-copy")
+    if program not in WL_COPY_SENSITIVE:
+        try:
+            usage = subprocess.run([program, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, env=trusted_env(), timeout=3).stdout
+        except (OSError, subprocess.SubprocessError):
+            usage = b""
+        WL_COPY_SENSITIVE[program] = b"--sensitive" in usage
+    flags = ["--sensitive"] if WL_COPY_SENSITIVE[program] else []
+    subprocess.run([program] + flags + ["--type", "text/plain;charset=utf-8"],
+                   input=text.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   env=trusted_env(), timeout=5, check=True)
 
 
 def op_linkoder(req, event):
@@ -3958,10 +4525,6 @@ def op_linkoder(req, event):
     if not isinstance(path, str) or not os.path.isabs(path):
         send_error(req["id"], "EINVAL", "Select a regular file")
         return
-    def copy(text):
-        subprocess.run([trusted_program("wl-copy"), "--type", "text/plain;charset=utf-8"],
-                       input=text.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       env=trusted_env(), timeout=5, check=True)
     try:
         parent, leaf = open_parent_safely(resolve_trusted_leaf(to_bytes(path)))
         try:
@@ -3971,11 +4534,11 @@ def op_linkoder(req, event):
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError("Select a regular file")
-            code, url = linkoding.encode(req, trusted_env(), linkoding.trusted_runtime(), fd, event)
+            code, url, note = linkoding.encode(req, trusted_env(), linkoding.trusted_runtime(trusted_program), fd, event)
         finally:
             os.close(fd)
         linkoding.check_cancelled(event)
-        send_done(req["id"], **linkoding.deliver(code, url, req.get("fragment") is True, copy))
+        send_done(req["id"], note=note, **linkoding.deliver(code, url, req.get("fragment") is True, copy_sensitive_text))
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as e:
         send_error(req["id"], "ECANCELED" if event.is_set() else "ELNKR", str(e), path)
 
@@ -4067,8 +4630,77 @@ def valid_block_device(value):
     return isinstance(value, str) and value.startswith("/dev/") and ".." not in value
 
 
-def udisks_mount(device):
-    proc = run_trusted("udisksctl", ["mount", "-b", device], timeout=90)
+UDISKS_SETTLE = 30.0
+
+
+def udisks_late(stage):
+    return "udisks is still %s it and may finish later, so check the drive again" % stage
+
+
+def block_devices():
+    tree = run_tool(["lsblk", "-J", "-o", "NAME,PATH,FSTYPE,MOUNTPOINT"])
+    if not tree:
+        return None
+    return flatten_lsblk(tree.get("blockdevices"))
+
+
+def find_block(devices, device):
+    target = os.path.realpath(device)
+    for dev in devices:
+        path = str(dev.get("path") or "")
+        if path and (path == device or os.path.realpath(path) == target):
+            return dev
+    return None
+
+
+def block_state(device, check):
+    devices = block_devices()
+    if devices is None:
+        return None
+    return check(find_block(devices, device))
+
+
+def mounted_at(dev):
+    return str(dev.get("mountpoint") or "") if dev else ""
+
+
+def unmounted(dev):
+    return dev is None or not dev.get("mountpoint")
+
+
+def locked(dev):
+    return dev is None or not dev.get("children")
+
+
+def unlocked_as(dev):
+    for child in (dev or {}).get("children") or []:
+        if valid_block_device(child.get("path")):
+            return str(child.get("path"))
+    return ""
+
+
+def gone(dev):
+    return dev is None
+
+
+def settle(device, check, cancel_event):
+    deadline = time.monotonic() + UDISKS_SETTLE
+    while True:
+        result = block_state(device, check)
+        if result:
+            return result
+        if time.monotonic() >= deadline or cancel_event.wait(1.0):
+            return None
+
+
+def udisks_mount(device, cancel_event):
+    try:
+        proc = run_trusted("udisksctl", ["mount", "-b", device], timeout=90)
+    except subprocess.TimeoutExpired:
+        path = settle(device, mounted_at, cancel_event)
+        if not path:
+            raise
+        return path, ""
     out = (proc.stdout or "").strip()
     if proc.returncode != 0:
         return None, (proc.stderr or out or "could not mount").strip()
@@ -4082,12 +4714,12 @@ def op_mountdev(req, cancel_event):
         send_error(req_id, "EINVAL", "block device required")
         return
     try:
-        path, message = udisks_mount(device)
+        path, message = udisks_mount(device, cancel_event)
     except FileNotFoundError:
         send_error(req_id, "EUNSUPPORTED", "udisksctl is not installed")
         return
     except subprocess.TimeoutExpired:
-        send_error(req_id, "ETIMEDOUT", "mount timed out")
+        send_error(req_id, "ETIMEDOUT", udisks_late("mounting"))
         return
     if path is None:
         send_error(req_id, "EMOUNT", message)
@@ -4105,10 +4737,16 @@ def op_unlockdev(req, cancel_event):
     if not isinstance(passphrase, str) or not passphrase:
         send_error(req_id, "EINVAL", "passphrase required")
         return
+    stage = "unlocking"
     try:
-        proc = run_trusted("udisksctl", ["unlock", "-b", device, "--key-file", "/dev/stdin"],
-                           stdin_text=passphrase, timeout=120)
-        cleartext = unlocked_device((proc.stdout or "") + "\n" + (proc.stderr or ""), device)
+        try:
+            proc = run_trusted("udisksctl", ["unlock", "-b", device, "--key-file", "/dev/stdin"],
+                               stdin_text=passphrase, timeout=120)
+            cleartext = unlocked_device((proc.stdout or "") + "\n" + (proc.stderr or ""), device)
+        except subprocess.TimeoutExpired:
+            cleartext = settle(device, unlocked_as, cancel_event)
+            if not cleartext:
+                raise
         if not valid_block_device(cleartext):
             message = udisks_message(proc.stderr or proc.stdout, "could not unlock")
             if any(hint in message.lower() for hint in WRONG_PASSPHRASE):
@@ -4116,15 +4754,25 @@ def op_unlockdev(req, cancel_event):
             else:
                 send_error(req_id, "EUNLOCK", message)
             return
-        path, message = udisks_mount(cleartext)
+        stage = "mounting"
+        path, message = udisks_mount(cleartext, cancel_event)
     except FileNotFoundError:
         send_error(req_id, "EUNSUPPORTED", "udisksctl is not installed")
         return
     except subprocess.TimeoutExpired:
-        send_error(req_id, "ETIMEDOUT", "unlock timed out")
+        send_error(req_id, "ETIMEDOUT", udisks_late(stage))
         return
     emit({"id": req_id, "t": "done", "device": cleartext, "path": path or "",
           "message": udisks_message(message, "") if path is None else ""})
+
+
+def udisks_step(args, device, check, cancel_event):
+    try:
+        return run_trusted("udisksctl", args, timeout=60)
+    except subprocess.TimeoutExpired:
+        if settle(device, check, cancel_event):
+            return subprocess.CompletedProcess(args, 0, "", "")
+        raise
 
 
 def op_unmountdev(req, cancel_event):
@@ -4134,8 +4782,10 @@ def op_unmountdev(req, cancel_event):
     if not valid_block_device(device):
         send_error(req_id, "EINVAL", "block device required")
         return
+    stage = "unmounting"
+    container = ""
     try:
-        proc = run_trusted("udisksctl", ["unmount", "-b", device], timeout=60)
+        proc = udisks_step(["unmount", "-b", device], device, unmounted, cancel_event)
         if proc.returncode != 0:
             send_error(req_id, "EMOUNT", (proc.stderr or proc.stdout or "could not unmount").strip())
             return
@@ -4145,12 +4795,15 @@ def op_unmountdev(req, cancel_event):
             return
         container = crypto_container(tree.get("blockdevices") if tree else None, device)
         if container:
-            proc = run_trusted("udisksctl", ["lock", "-b", container], timeout=60)
+            stage = "locking"
+            proc = udisks_step(["lock", "-b", container], container, locked, cancel_event)
             if proc.returncode != 0:
                 send_error(req_id, "ELOCK", udisks_message(proc.stderr or proc.stdout, "could not lock"))
                 return
         if power_off:
-            proc = run_trusted("udisksctl", ["power-off", "-b", container or device], timeout=60)
+            stage = "powering off"
+            target = container or device
+            proc = udisks_step(["power-off", "-b", target], target, gone, cancel_event)
             if proc.returncode != 0:
                 send_error(req_id, "EMOUNT", udisks_message(proc.stderr or proc.stdout, "could not power off"))
                 return
@@ -4158,7 +4811,8 @@ def op_unmountdev(req, cancel_event):
         send_error(req_id, "EUNSUPPORTED", "udisksctl is not installed")
         return
     except subprocess.TimeoutExpired:
-        send_error(req_id, "ETIMEDOUT", "unmount timed out")
+        late = udisks_late(stage)
+        send_error(req_id, "ETIMEDOUT", late if stage == "unmounting" else "it was unmounted, but " + late)
         return
     emit({"id": req_id, "t": "done", "locked": bool(container)})
 
@@ -4325,16 +4979,8 @@ def op_cancel(req):
     if ev is not None:
         ev.set()
     else:
-        handle = None
-        key = None
         with WATCH_LOCK:
-            for pth, h in WATCHES.items():
-                if h.req_id == target:
-                    handle = h
-                    key = pth
-                    break
-            if key is not None:
-                del WATCHES[key]
+            handle = WATCHES.pop(target, None)
         if handle:
             stop_watch(handle, cancelled=True)
     send_done(req_id)
@@ -4534,9 +5180,10 @@ def extract_argv(work_fd):
     return [trusted_program("bsdtar"), "-xvf", "-", "-C", "/proc/self/fd/%d" % work_fd]
 
 
-def make_work_dir(dir_fd, prefix):
+def make_work_dir(dir_fd, kind):
+    sweep_abandoned(dir_fd)
     while True:
-        name = prefix + os.urandom(6).hex().encode()
+        name = work_prefix(kind) + os.urandom(6).hex().encode()
         try:
             os.mkdir(name, 0o700, dir_fd=dir_fd)
             return name
@@ -4587,7 +5234,8 @@ def run_bsdtar(argv, req_id, cancel_event, total, measure, on_entry=None, stdin_
     proc = subprocess.Popen(argv, stdin=stdin,
                             stdout=subprocess.DEVNULL if stdout_fd is None else stdout_fd,
                             stderr=subprocess.PIPE, env=trusted_env(),
-                            close_fds=True, pass_fds=tuple(pass_fds), start_new_session=True)
+                            close_fds=True, pass_fds=tuple(pass_fds), start_new_session=True,
+                            preexec_fn=orphan_guard())
     if stdin_data is not None:
         def feed():
             try:
@@ -4701,7 +5349,7 @@ def op_extract(req, cancel_event):
             send_error(req_id, "EINVAL", "an archive file is required", path)
             return
         os.set_blocking(arch_fd, True)
-        work_name = make_work_dir(pfd, b".omafile-extract-")
+        work_name = make_work_dir(pfd, b"extract")
         work_fd = os.open(work_name, PATH_OPEN_FLAGS | os.O_NOFOLLOW, dir_fd=pfd)
         try:
             argv = extract_argv(work_fd)
@@ -4817,8 +5465,9 @@ def op_compress(req, cancel_event):
             send_error(req_id, "EUNSUPPORTED", "bsdtar is not installed", parent)
             return
         sizes = compress_sizes(pfd, names)
+        sweep_abandoned(pfd)
         while True:
-            work = b".omafile-compress-" + os.urandom(6).hex().encode() + to_bytes(suffix)
+            work = work_prefix(b"compress") + os.urandom(6).hex().encode() + to_bytes(suffix)
             try:
                 out_fd = os.open(work, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=pfd)
                 break
@@ -4860,6 +5509,30 @@ def op_compress(req, cancel_event):
         os.close(pfd)
 
 
+_DETACHED = []
+
+
+def reap_detached():
+    alive = []
+    for proc in _DETACHED:
+        if proc.poll() is None:
+            alive.append(proc)
+    _DETACHED[:] = alive
+
+
+def transcode_input(path):
+    parent, leaf = open_parent_safely(resolve_trusted_leaf(to_bytes(path)))
+    try:
+        mode = os.stat(leaf, dir_fd=parent, follow_symlinks=False).st_mode
+        if stat.S_ISLNK(mode):
+            raise OSError(errno.ELOOP, "input changed to a link")
+        if not stat.S_ISREG(mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        return to_str(os.path.join(real_dir(parent), leaf))
+    finally:
+        os.close(parent)
+
+
 def op_transcode(req):
     req_id = req["id"]
     paths = req.get("paths")
@@ -4867,11 +5540,14 @@ def op_transcode(req):
             or not all(isinstance(p, str) and "\0" not in p and os.path.isabs(p) for p in paths)):
         send_error(req_id, "EINVAL", "a list of absolute paths is required")
         return
-    paths = list(dict.fromkeys(paths))
+    targets = {}
     for path in paths:
-        if not os.path.isfile(path):
-            send_error(req_id, "ENOENT", "no regular file at path", path)
+        try:
+            targets[transcode_input(path)] = None
+        except OSError as e:
+            send_error(req_id, errno_code(e), e.strerror or str(e), path)
             return
+    paths = list(targets)
     programs = []
     for name in ("omarchy-launch-floating-terminal-with-presentation", "omarchy-transcode"):
         program = shutil.which(name)
@@ -4900,20 +5576,523 @@ def op_transcode(req):
     _DETACHED.append(proc)
     send_done(req_id, launched=len(paths))
 
-_archive_locks = [threading.Lock() for _ in range(32)]
+
+OMARCHY_EDITOR_FILE = os.path.join(HOME, ".local", "state", "omarchy", "defaults", "editor")
+OMARCHY_AGENT_FILE = os.path.join(HOME, ".config", "omarchy", "defaults", "agent")
+OMARCHY_DEFAULT_EDITOR = "nvim"
+DEFAULT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+PROGRAM_CHECK_LIMIT = 64
+
+
+def read_omarchy_default(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        data = os.read(fd, 4096)
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+    lines = data.decode("utf-8", "replace").splitlines()
+    value = lines[0].strip() if lines else ""
+    return value if DEFAULT_NAME_RE.match(value) else ""
+
+
+def program_found(name, search_path):
+    if not isinstance(name, str) or not name or len(name) > 4096 or "\0" in name:
+        return False
+    if name.startswith("~/"):
+        name = os.path.join(HOME, name[2:])
+    if "/" in name:
+        return os.path.isabs(name) and os.path.isfile(name) and os.access(name, os.X_OK)
+    return shutil.which(name, path=search_path) is not None
+
+
+def op_defaults(req):
+    req_id = req["id"]
+    names = req.get("names") or []
+    if not isinstance(names, list) or len(names) > PROGRAM_CHECK_LIMIT or not all(isinstance(n, str) for n in names):
+        send_error(req_id, "EINVAL", "names must be a list of at most %d strings" % PROGRAM_CHECK_LIMIT)
+        return
+    search_path = os.environ.get("PATH") or "/usr/bin:/bin"
+    agent = read_omarchy_default(OMARCHY_AGENT_FILE)
+    emit({"id": req_id, "t": "defaults",
+          "editor": read_omarchy_default(OMARCHY_EDITOR_FILE) or OMARCHY_DEFAULT_EDITOR,
+          "agent": agent, "agentFound": bool(agent) and program_found(agent, search_path),
+          "found": {name: program_found(name, search_path) for name in names}})
+    send_done(req_id)
+
+
+EDIT_LIMIT = 1 << 20
+EDIT_WRITE_LIMIT = 8 << 20
+EDIT_LINE_LIMIT = 20000
+UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def file_identity(st):
+    return {"ino": str(st.st_ino), "dev": str(st.st_dev), "mtimeNs": str(st.st_mtime_ns), "size": st.st_size}
+
+
+def same_identity(st, expect):
+    return (isinstance(expect, dict) and str(st.st_ino) == str(expect.get("ino"))
+            and str(st.st_dev) == str(expect.get("dev")) and str(st.st_mtime_ns) == str(expect.get("mtimeNs"))
+            and st.st_size == expect.get("size"))
+
+
+def resolve_trusted_leaf(path_bytes):
+    mounts = None
+    current = os.path.normpath(path_bytes)
+    for _ in range(MAX_LINK_HOPS):
+        pfd, leaf = open_parent_safely(current)
+        try:
+            lst = lstat_at(pfd, leaf)
+            base = real_dir(pfd)
+            if lst is None or not stat.S_ISLNK(lst.st_mode):
+                return os.path.join(base, leaf)
+            if mounts is None:
+                mounts = mount_entries()
+            target = trusted_link_target(pfd, leaf, mounts, "this is a link Omafile will not follow", current)
+            if target is None:
+                return os.path.join(base, leaf)
+        finally:
+            os.close(pfd)
+        current = os.path.normpath(target if target.startswith(b"/") else os.path.join(base, target))
+    raise OSError(errno.ELOOP, "too many links", to_str(path_bytes))
+
+
+def op_readtext(req):
+    req_id = req["id"]
+    path = req.get("path")
+    if not isinstance(path, str) or not path.startswith("/"):
+        send_error(req_id, "EINVAL", "absolute path required")
+        return
+    try:
+        real = resolve_trusted_leaf(to_bytes(path))
+        pfd, leaf = open_parent_safely(real)
+    except OSError as e:
+        send_error(req_id, errno_code(e), e.strerror or str(e), path)
+        return
+    try:
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=pfd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                send_error(req_id, "EINVAL", "not a regular file", path)
+                return
+            if st.st_size > EDIT_LIMIT:
+                send_error(req_id, "EFBIG", "this file is over 1 MB, too big to edit here", path)
+                return
+            os.set_blocking(fd, True)
+            chunks = []
+            got = 0
+            while got <= EDIT_LIMIT:
+                chunk = os.read(fd, EDIT_LIMIT + 1 - got)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                got += len(chunk)
+        finally:
+            os.close(fd)
+        data = b"".join(chunks)
+        if len(data) > EDIT_LIMIT:
+            send_error(req_id, "EFBIG", "this file is over 1 MB, too big to edit here", path)
+            return
+        bom = data.startswith(UTF8_BOM)
+        if bom:
+            data = data[len(UTF8_BOM):]
+        if b"\0" in data:
+            send_error(req_id, "EBINARY", "this is not a text file", path)
+            return
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            send_error(req_id, "EBINARY", "this file is not UTF-8 text", path)
+            return
+        crlf_count = text.count("\r\n")
+        crlf = crlf_count > 0 and crlf_count >= text.count("\n") - crlf_count
+        if crlf_count:
+            text = text.replace("\r\n", "\n")
+        if "\r" in text:
+            send_error(req_id, "EBINARY", "this file has carriage returns the editor would change", path)
+            return
+        if max(len(line) for line in text.split("\n")) > EDIT_LINE_LIMIT:
+            send_error(req_id, "ELONGLINE", "this file has a line over 20,000 characters, too long to edit here", path)
+            return
+        writable = os.access(real, os.W_OK)
+        emit(dict({"id": req_id, "t": "text", "text": text, "path": to_str(real), "crlf": crlf, "bom": bom,
+                   "writable": writable}, **file_identity(st)))
+        send_done(req_id)
+    except OSError as e:
+        send_error(req_id, errno_code(e), e.strerror or str(e), path)
+    finally:
+        os.close(pfd)
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "the write made no progress")
+        view = view[written:]
+
+
+def replace_contents(pfd, leaf, data, mode, gid):
+    mode &= ~(stat.S_ISUID | stat.S_ISGID)
+    stem = leaf[:180]
+    while True:
+        work = b"." + stem + b".omafile-" + os.urandom(4).hex().encode()
+        try:
+            fd = os.open(work, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=pfd)
+            break
+        except FileExistsError:
+            continue
+    try:
+        try:
+            if os.fstat(fd).st_gid != gid:
+                try:
+                    os.fchown(fd, -1, gid)
+                except OSError:
+                    raise PermissionError(errno.EPERM, "could not keep the file's group")
+            write_all(fd, data)
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(work, leaf, src_dir_fd=pfd, dst_dir_fd=pfd)
+    except BaseException:
+        try:
+            os.unlink(work, dir_fd=pfd)
+        except OSError:
+            pass
+        raise
+
+
+def reserve_length(fd, old_size, data):
+    if len(data) <= old_size:
+        return
+    try:
+        try:
+            os.posix_fallocate(fd, 0, len(data))
+            return
+        except OSError as e:
+            if e.errno not in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                raise
+        os.lseek(fd, old_size, os.SEEK_SET)
+        write_all(fd, data[old_size:])
+    except BaseException:
+        try:
+            os.ftruncate(fd, old_size)
+        except OSError:
+            pass
+        raise
+
+
+def overwrite_contents(pfd, leaf, data, lst):
+    fd = os.open(leaf, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=pfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_ino != lst.st_ino or st.st_dev != lst.st_dev:
+            raise OSError(errno.EAGAIN, "the file changed while saving")
+        os.set_blocking(fd, True)
+        reserve_length(fd, st.st_size, data)
+        os.lseek(fd, 0, os.SEEK_SET)
+        write_all(fd, data)
+        os.ftruncate(fd, len(data))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def op_writetext(req):
+    req_id = req["id"]
+    path = req.get("path")
+    text = req.get("text")
+    if not isinstance(path, str) or not path.startswith("/") or not isinstance(text, str):
+        send_error(req_id, "EINVAL", "absolute path and text required")
+        return
+    if len(text) > EDIT_WRITE_LIMIT:
+        send_error(req_id, "EFBIG", "the text is too long to save here", path)
+        return
+    try:
+        data = text.encode("utf-8")
+    except UnicodeEncodeError:
+        send_error(req_id, "EINVAL", "the text has characters that cannot be saved as UTF-8", path)
+        return
+    if req.get("crlf") is True:
+        data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    if req.get("bom") is True:
+        data = UTF8_BOM + data
+    force = req.get("force") is True
+    try:
+        pfd, leaf = open_parent_safely(to_bytes(path))
+    except OSError as e:
+        send_error(req_id, errno_code(e), e.strerror or str(e), path)
+        return
+    try:
+        lst = lstat_at(pfd, leaf)
+        if lst is not None and not stat.S_ISREG(lst.st_mode):
+            send_error(req_id, "EINVAL", "this is no longer a regular file", path)
+            return
+        if not force and (lst is None or not same_identity(lst, req.get("expect"))):
+            send_error(req_id, "ECONFLICT", "deleted" if lst is None else "changed", path)
+            return
+        if lst is None:
+            fd = os.open(leaf, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=pfd)
+            try:
+                write_all(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        elif lst.st_nlink == 1 and lst.st_uid == os.geteuid():
+            try:
+                replace_contents(pfd, leaf, data, stat.S_IMODE(lst.st_mode), lst.st_gid)
+            except PermissionError:
+                overwrite_contents(pfd, leaf, data, lst)
+        else:
+            overwrite_contents(pfd, leaf, data, lst)
+        st = os.lstat(leaf, dir_fd=pfd)
+        send_done(req_id, path=path, **file_identity(st))
+    except OSError as e:
+        send_error(req_id, errno_code(e), e.strerror or str(e), path)
+    finally:
+        os.close(pfd)
+
+
+DUP_FILE_LIMIT = 300000
+DUP_GROUP_LIMIT = 2000
+DUP_PART = 65536
+DUP_PROGRESS_SECONDS = 0.3
+DUP_MAX_DEPTH = 64
+DUP_DIR_LIMIT = 100000
+DUP_ENTRY_LIMIT = 3000000
+
+
+def dup_digest(path, size, partial, cancel_event):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size != size:
+            return None
+        os.set_blocking(fd, True)
+        h = hashlib.blake2b(digest_size=20)
+        if partial and size > 2 * DUP_PART:
+            h.update(os.pread(fd, DUP_PART, 0))
+            h.update(os.pread(fd, DUP_PART, size - DUP_PART))
+            return h.digest()
+        while True:
+            if cancel_event.is_set():
+                return None
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                return h.digest()
+            h.update(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def dup_item(item, size):
+    return {"path": to_str(item[0]), "mtime": int(item[3]), "size": size, "dev": item[1], "ino": item[2]}
+
+
+def dup_split(items, size, partial, cancel_event, progress):
+    buckets = {}
+    for item in items:
+        if cancel_event.is_set():
+            return []
+        digest = dup_digest(item[0], size, partial, cancel_event)
+        progress()
+        if digest is not None:
+            buckets.setdefault(digest, []).append(item)
+    return [b for b in buckets.values() if len(b) > 1]
+
+
+def dup_matches(items, size, cancel_event, progress):
+    out = []
+    for bucket in dup_split(items, size, True, cancel_event, progress):
+        if size <= 2 * DUP_PART:
+            out.append(bucket)
+        else:
+            out.extend(dup_split(bucket, size, False, cancel_event, progress))
+    return out
+
+
+def op_duplicates(req, cancel_event):
+    req_id = req["id"]
+    root = req.get("root")
+    target = req.get("path")
+    hidden = req.get("hidden") is True
+    if not isinstance(root, str) or not root.startswith("/") or (target is not None and (
+            not isinstance(target, str) or not target.startswith("/"))):
+        send_error(req_id, "EINVAL", "absolute root required")
+        return
+    root_bytes = to_bytes(root)
+    try:
+        root_st = os.stat(root_bytes)
+    except OSError as e:
+        send_error(req_id, errno_code(e), e.strerror or str(e), root)
+        return
+    if not stat.S_ISDIR(root_st.st_mode):
+        send_error(req_id, "ENOTDIR", "not a folder", root)
+        return
+    want_size = None
+    target_key = None
+    target_item = None
+    if target is not None:
+        try:
+            tst = os.stat(to_bytes(target))
+        except OSError as e:
+            send_error(req_id, errno_code(e), e.strerror or str(e), target)
+            return
+        if not stat.S_ISREG(tst.st_mode):
+            send_error(req_id, "EINVAL", "not a regular file", target)
+            return
+        if tst.st_size == 0:
+            send_error(req_id, "EINVAL", "this file is empty, so every empty file would match", target)
+            return
+        want_size = tst.st_size
+        target_key = (tst.st_dev, tst.st_ino)
+        target_item = (to_bytes(target), tst.st_dev, tst.st_ino, tst.st_mtime)
+    trash = os.path.realpath(to_bytes(os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"), "Trash")))
+    by_size = {}
+    scanned = 0
+    kept = 0
+    truncated = False
+    last = [0.0]
+
+    def tick(phase, current, done=0, total=0, force=False):
+        now = time.monotonic()
+        if not force and now - last[0] < DUP_PROGRESS_SECONDS:
+            return
+        last[0] = now
+        emit({"id": req_id, "t": "progress", "phase": phase, "files": scanned, "current": to_str(current),
+              "done": done, "total": total})
+
+    stack = [(root_bytes, 0)]
+    folders = 0
+    entries = 0
+    while stack and not truncated:
+        if cancel_event.is_set():
+            send_error(req_id, "ECANCELED", "cancelled")
+            return
+        current, depth = stack.pop()
+        folders += 1
+        if folders > DUP_DIR_LIMIT:
+            truncated = True
+            break
+        tick("looking", current)
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    entries += 1
+                    if entries % 512 == 0 and cancel_event.is_set():
+                        send_error(req_id, "ECANCELED", "cancelled")
+                        return
+                    if entries > DUP_ENTRY_LIMIT:
+                        truncated = True
+                        break
+                    if entry.name == b".Trash" or entry.name.startswith(b".Trash-"):
+                        continue
+                    if not hidden and entry.name.startswith(b"."):
+                        continue
+                    try:
+                        lst = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(lst.st_mode):
+                        if lst.st_dev != root_st.st_dev or (entry.name == b"Trash" and os.path.realpath(entry.path) == trash):
+                            continue
+                        if depth >= DUP_MAX_DEPTH:
+                            truncated = True
+                            continue
+                        stack.append((entry.path, depth + 1))
+                        continue
+                    if not stat.S_ISREG(lst.st_mode) or lst.st_size == 0:
+                        continue
+                    scanned += 1
+                    if want_size is not None and lst.st_size != want_size:
+                        continue
+                    by_size.setdefault(lst.st_size, []).append((entry.path, lst.st_dev, lst.st_ino, lst.st_mtime))
+                    kept += 1
+                    if kept >= DUP_FILE_LIMIT:
+                        truncated = True
+                        break
+        except OSError:
+            continue
+    if target_key is not None and not any((i[1], i[2]) == target_key for i in by_size.get(want_size, [])):
+        by_size.setdefault(want_size, []).insert(0, target_item)
+    candidates = []
+    for size, items in by_size.items():
+        seen = set()
+        unique = []
+        for item in items:
+            key = (item[1], item[2])
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(target_item if key == target_key else item)
+        if len(unique) > 1:
+            candidates.append((size, unique))
+    total = sum(len(items) for _, items in candidates)
+    done = [0]
+
+    def progress():
+        done[0] += 1
+        tick("comparing", b"", done[0], total)
+
+    groups = []
+    if target is not None:
+        for size, items in candidates:
+            if not any((i[1], i[2]) == target_key for i in items):
+                continue
+            for bucket in dup_matches(items, size, cancel_event, progress):
+                if any((i[1], i[2]) == target_key for i in bucket):
+                    first = [i for i in bucket if (i[1], i[2]) == target_key]
+                    rest = sorted((i for i in bucket if (i[1], i[2]) != target_key), key=lambda i: i[0])
+                    groups.append({"size": size, "items": [dup_item(i, size) for i in first + rest]})
+    else:
+        for size, items in sorted(candidates, key=lambda c: -c[0]):
+            for bucket in dup_matches(items, size, cancel_event, progress):
+                bucket.sort(key=lambda i: (i[3], i[0]))
+                groups.append({"size": size, "items": [dup_item(i, size) for i in bucket]})
+            if len(groups) >= DUP_GROUP_LIMIT:
+                truncated = True
+                break
+    if cancel_event.is_set():
+        send_error(req_id, "ECANCELED", "cancelled")
+        return
+    groups.sort(key=lambda g: -g["size"] * (len(g["items"]) - 1))
+    tick("comparing", b"", total, total, force=True)
+    send_done(req_id, groups=groups[:DUP_GROUP_LIMIT], scanned=scanned, truncated=truncated)
+
+
+ARCHIVE_LOCK = threading.Lock()
+ACTIVE_ARCHIVES = set()
 
 
 def sevenzip_program():
-    path = os.path.realpath("/usr/bin/7z")
-    st = os.lstat(path)
-    if (not stat.S_ISREG(st.st_mode) or not trusted_node(st) or not os.access(path, os.X_OK)
-            or not trusted_directory_chain(os.path.dirname(path))):
-        raise OSError("No trusted 7-Zip executable found")
-    return path
+    return trusted_program("7z")
+
+
+def sevenzip_env():
+    env = trusted_env()
+    if os.environ.get("TZ"):
+        env["TZ"] = os.environ["TZ"]
+    return env
 
 
 def op_sevenzip(req, event):
     import sevenzip
+    sevenzip.environment = sevenzip_env
     req_id = req["id"]
     allow_remaining = False
     def confirm(message):
@@ -4928,20 +6107,27 @@ def op_sevenzip(req, event):
         sevenzip.process(None, req, event, None, None)
         send_done(req_id)
         return
-    if req.get("action") == "probe":
-        package = subprocess.run([trusted_program("pacman"), "-Q", "7zip"], env=trusted_env(),
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        if package.returncode or not os.access("/usr/bin/7z", os.X_OK):
-            send_error(req_id, "ENOENT", "Install the 7zip package to enable archive tools")
+    action = req.get("action")
+    if action == "release":
+        sevenzip.release(req.get("path"))
+        send_done(req_id)
+        return
+    if action == "probe":
+        pkg = subprocess.run([trusted_program("pacman"), "-Q", "7zip"], env=trusted_env(),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        if pkg.returncode:
+            send_error(req_id, "ENOENT", "Install the 7zip package to use archive tools")
             return
+    state = {}
+    def conflict(source, dest, both_dirs, over_folder):
+        return resolve_conflict(req_id, event, source, dest, b"", "ask", state, both_dirs, over_folder)
+
     def progress(percent, current):
         emit(dict(t="progress", id=req_id, percent=percent, current=current))
 
-    class Reported(Exception):
+    class DeliveryReported(Exception):
         pass
-    state = {"hasFolders": any(os.path.isdir(p) for p in req.get("sources", []))}
-    def conflict(src, name, directory, file_over_folder):
-        return resolve_conflict(req_id, event, src, name, b"", "ask", state, directory, file_over_folder=file_over_folder)
+
     def deliver(paths, dest):
         if req.get("extractHere") is True and req.get("action") == "extract" and req.get("members") is None and not req.get("folder"):
             source = paths[0] if len(paths) == 1 else paths[0].parent
@@ -4961,25 +6147,29 @@ def op_sevenzip(req, event):
         op_copy_move({"id": req_id, "sources": list(map(str, paths)), "dest": str(dest)}, event, True,
                      lambda _, **fields: result.append(fields))
         if not result:
-            raise Reported()
+            raise DeliveryReported()
         return result[0]
-    lock = _archive_locks[hash(os.path.realpath(req.get("path") or ".")) % len(_archive_locks)]
+
+    key = os.path.realpath(req.get("path") or ".") if action in ("create", "move", "add") else None
+    if key:
+        with ARCHIVE_LOCK:
+            if key in ACTIVE_ARCHIVES:
+                send_error(req_id, "EBUSY", "Another change to this archive is in progress")
+                return
+            ACTIVE_ARCHIVES.add(key)
     try:
-        if not lock.acquire(blocking=False):
-            raise sevenzip.ArchiveError("Another archive operation is running; try again")
-        try:
-                result = sevenzip.process(sevenzip_program(), req, event, conflict, deliver, confirm, progress)
-        finally:
-            lock.release()
-        rows = result.pop("rows", [])
-        for start in range(0, len(rows), 256):
-            sevenzip.checked(event)
-            emit({"id": req_id, "t": "entries", "rows": rows[start:start+256]})
+        result = sevenzip.process(sevenzip_program(), req, event, conflict, deliver, confirm, progress)
         send_done(req_id, **result)
-    except Reported:
+    except DeliveryReported:
         pass
+    except sevenzip.ArchiveStale as e:
+        send_error(req_id, "ESTALE", str(e))
     except (ValueError, OSError) as e:
         send_error(req_id, "ECANCELED" if event.is_set() else "E7ZIP", str(e))
+    finally:
+        if key:
+            with ARCHIVE_LOCK:
+                ACTIVE_ARCHIVES.discard(key)
 
 
 CANCELLABLE_OPS = {
@@ -5002,9 +6192,11 @@ CANCELLABLE_OPS = {
     "counts": op_counts,
     "extract": op_extract,
     "compress": op_compress,
+    "duplicates": op_duplicates,
 }
 
 SIMPLE_OPS = {
+    "transcode": op_transcode,
     "clipset": op_clipset,
     "clipget": op_clipget,
     "cliptext": op_cliptext,
@@ -5013,8 +6205,10 @@ SIMPLE_OPS = {
     "samedev": op_samedev,
     "stat": op_stat,
     "peek": op_peek,
-    "transcode": op_transcode,
     "thumbtypes": op_thumbtypes,
+    "defaults": op_defaults,
+    "readtext": op_readtext,
+    "writetext": op_writetext,
     "bookmarks": op_bookmarks,
     "setbookmarks": op_setbookmarks,
     "trash": op_trash,
@@ -5029,10 +6223,10 @@ SIMPLE_OPS = {
     "identity": op_identity,
     "opener": op_opener,
     "setopener": op_setopener,
-    "openfiles": op_openfiles,
     "chmod": op_chmod,
     "chown": op_chown,
     "unpin": op_unpin,
+    "guard": op_guard,
     "symlink": op_symlink,
     "freespace": op_freespace,
     "drives": op_drives,
@@ -5115,6 +6309,36 @@ def handle_line(raw):
                 ACTIVE_THREADS.remove(t)
         send_error(req["id"], "EAGAIN", "the helper is too busy, try again")
 
+def cancel_inflight():
+    with INFLIGHT_LOCK:
+        events = [info["cancel"] for info in INFLIGHT.values()]
+    for ev in events:
+        ev.set()
+
+
+def stop_reading(signum, frame):
+    try:
+        fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        os.dup2(fd, 0)
+    finally:
+        os.close(fd)
+
+
+def shutdown():
+    close_elevated()
+    while True:
+        cancel_inflight()
+        with ACTIVE_THREADS_LOCK:
+            remaining = list(ACTIVE_THREADS)
+        if not remaining:
+            break
+        for t in remaining:
+            t.join(timeout=0.1)
+
+
 def main():
     cache = os.environ.get("XDG_CACHE_HOME", "")
     sys.pycache_prefix = os.path.join(cache if os.path.isabs(cache) else os.path.join(HOME, ".cache"), "omafile", "pycache")
@@ -5122,23 +6346,14 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="strict")
     except AttributeError:
         pass
+    signal.signal(signal.SIGTERM, stop_reading)
     for raw in sys.stdin.buffer:
         try:
             handle_line(raw)
         except Exception as e:
             sys.stderr.write("bad request line: %s\n" % e)
             sys.stderr.flush()
-    close_elevated()
-    deadline = time.monotonic() + 15.0
-    while True:
-        with ACTIVE_THREADS_LOCK:
-            remaining = list(ACTIVE_THREADS)
-        with ELEVATED_LOCK:
-            waiting = bool(ELEVATED)
-        if not remaining or (not waiting and time.monotonic() >= deadline):
-            break
-        for t in remaining:
-            t.join(timeout=0.1)
+    shutdown()
 
 if __name__ == "__main__":
     main()

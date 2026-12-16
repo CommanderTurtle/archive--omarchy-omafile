@@ -33,6 +33,7 @@ Item {
   property var userDirs: ({})
   property int trashCount: 0
   property real trashBytes: 0
+  property var trashRoots: []
   property bool uiVisible: false
   property var recent: []
   signal recentHistoryChanged()
@@ -198,14 +199,16 @@ Item {
     }
   }
 
-  function cancel(id) {
+  function cancel(id, keepHandler) {
     if (!id) return
     request({ op: "cancel", target: id }, null)
-    releasePending(id)
+    var entry = _pending[id]
+    if (keepHandler !== true && (!entry || !entry.keepOnCancel)) releasePending(id)
   }
 
   function handleHelperExit() {
     helperReady = false
+    var stranded = _pending
     if (_bookmarkReadPending || _bookmarkWritePending)
       bookmarksError = "Bookmarks could not be synced: file helper stopped. Local bookmarks are saved."
     _bookmarkGeneration++
@@ -213,10 +216,7 @@ Item {
     _bookmarkWritePending = false
     _bookmarkWatchId = 0
     bookmarksLoaded = false
-    _queue = _queue.filter(function (line) {
-      var op = JSON.parse(line).op
-      return op !== "bookmarks" && op !== "setbookmarks" && op !== "unlockdev"
-    })
+    _queue = []
     _pending = ({})
     _progressPending = ({})
     progressTimer.stop()
@@ -245,8 +245,15 @@ Item {
       restartTimer.restart()
     } else {
       helperGaveUp = true
-      _queue = []
       helperError = "File helper stopped unexpectedly"
+    }
+    for (var id in stranded) {
+      var handlers = stranded[id]
+      if (!handlers || !handlers.onError) continue
+      try {
+        handlers.onError({ id: Number(id), t: "error", code: "EHELPER", message: "The file helper stopped" })
+      } catch (e) {
+      }
     }
   }
 
@@ -275,8 +282,6 @@ Item {
     var handlers = _pending[id]
     if (!handlers) return
     var type = String(msg.t || "")
-    // Progress is an absolute snapshot. Keep only the newest one per request;
-    // terminal/control messages must see that snapshot first, never after them.
     if (type === "progress") {
       _progressPending[id] = msg
       if (!progressTimer.running) progressTimer.start()
@@ -345,20 +350,29 @@ Item {
   }
 
   function unwatch(watchId, path) {
-    if (watchId) releasePending(watchId)
-    if (path) sendOneWay({ op: "unwatch", path: path })
+    if (!watchId) return
+    releasePending(watchId)
+    sendOneWay({ op: "unwatch", target: watchId })
   }
 
-  function statPaths(paths, onResult, pin) {
+  function statPaths(paths, onResult, pin, onError) {
     var req = { op: "stat", paths: paths }
     if (pin === true) req.pin = true
     return request(req, {
-      onData: function (m) { if (m.t === "stat" && onResult) onResult(m.items) }
+      onData: function (m) { if (m.t === "stat" && onResult) onResult(m.items) },
+      onError: function (m) { if (onError) onError(m) }
     })
   }
 
   function unpin(token) {
     if (token) sendOneWay({ op: "unpin", pin: String(token) })
+  }
+
+  function folderGuard(path, onResult, onError) {
+    return request({ op: "guard", path: path }, {
+      onData: function (m) { if (m.t === "guard" && onResult) onResult(m) },
+      onError: function (m) { if (onError) onError(m) }
+    })
   }
 
   function identity(onResult) {
@@ -377,11 +391,11 @@ Item {
     return request({ op: "setopener", mime: mime, handler: handler }, { onDone: onDone, onError: onError })
   }
 
-  function changeMode(path, setBits, clearBits, recursive, onDone, onError) {
-    return request({ op: "chmod", path: path, set: setBits, clear: clearBits, recursive: !!recursive }, {
-      onDone: onDone,
-      onError: onError
-    })
+  function changeMode(path, setBits, clearBits, recursive, pin, restore, onDone, onError) {
+    var req = { op: "chmod", path: path, set: setBits, clear: clearBits, recursive: !!recursive }
+    if (pin) req.pin = String(pin)
+    if (restore === true) req.restore = true
+    return request(req, { onDone: onDone, onError: onError })
   }
 
   function changeOwner(path, owner, group, recursive, privileged, pin, onDone, onError) {
@@ -389,7 +403,7 @@ Item {
     if (owner) req.owner = owner
     if (group) req.group = group
     if (privileged === true) req.privileged = true
-    if (privileged === true && pin) req.pin = String(pin)
+    if (pin) req.pin = String(pin)
     return request(req, { onDone: onDone, onError: onError })
   }
 
@@ -408,8 +422,6 @@ Item {
 
   property var _countCache: new Map()
 
-  // These are lookup hints for a long-lived shell, not a catalog of every
-  // path and mtime ever visited. Eviction changes no files or thumbnails.
   function rememberLookup(cache, key, value) {
     cache.set(key, value)
     if (cache.size > 4096) cache.delete(cache.keys().next().value)
@@ -628,8 +640,10 @@ Item {
     })
   }
 
-  function readClipboardText(onText) {
-    return request({ op: "cliptext" }, {
+  function readClipboardText(onText, limit) {
+    var body = { op: "cliptext" }
+    if (limit) body.limit = limit
+    return request(body, {
       onDone: function (m) { onText(String(m.text || "")) },
       onError: function () {}
     })
@@ -701,23 +715,22 @@ Item {
       onDone: function (m) {
         delete root._transferOwners[m.id]
         updateTransfer(m.id, {
-          state: "done", errors: m.errors || [],
+          state: "done", errors: (m.errors || []).concat(m.kept || []),
           copied: Number(m.copied) || 0, skipped: Number(m.skipped) || 0
         })
-        var made = root.createdPairs(m.created)
-        if (made.length > 0) {
-          root.recordUndo({
-            kind: op, sources: made.map(function (c) { return c.source }), dest: dest, created: made,
-            label: (op === "move" ? "Move " : "Copy ") + Model.formatCount(made.length, "item", "items")
-          })
-        }
+        root.recordTransferUndo(op, dest, m.created)
         trimTransferHistory()
         refreshTrash()
       },
       onError: function (m) {
         delete root._transferOwners[m.id]
-        updateTransfer(m.id, { state: m.code === "ECANCELED" ? "cancelled" : "failed", message: String(m.message || "") })
+        updateTransfer(m.id, {
+          state: m.code === "ECANCELED" ? "cancelled" : "failed", message: String(m.message || ""),
+          errors: (m.errors || []).concat(m.kept || []), copied: Number(m.copied) || 0, skipped: Number(m.skipped) || 0
+        })
+        root.recordTransferUndo(op, dest, m.created)
         trimTransferHistory()
+        if (m.created) refreshTrash()
       }
     })
     if (owner) _transferOwners[id] = owner
@@ -726,6 +739,15 @@ Item {
     next.push(record)
     transfers = next
     return id
+  }
+
+  function recordTransferUndo(op, dest, created) {
+    var made = createdPairs(created)
+    if (made.length === 0) return
+    recordUndo({
+      kind: op, sources: made.map(function (c) { return c.source }), dest: dest, created: made,
+      label: (op === "move" ? "Move " : "Copy ") + Model.formatCount(made.length, "item", "items")
+    })
   }
 
   function resolveConflict(jobId, action, applyAll, seq) {
@@ -770,7 +792,7 @@ Item {
   }
 
   function cancelTransfer(id) {
-    cancel(id)
+    cancel(id, true)
     delete _transferOwners[id]
     updateTransfer(id, { state: "cancelled" })
     trimTransferHistory()
@@ -842,16 +864,26 @@ Item {
     return entry
   }
 
+  function keepUndo(entry) {
+    var next = undoStack.slice()
+    next.push(entry)
+    undoStack = next
+  }
+
   function undo(onDone, onError) {
     var entry = popUndo()
     if (!entry) {
       if (onError) onError({ message: "Nothing to undo" })
       return
     }
-    applyReverse(entry, function () {
+    applyReverse(entry, function (outcome) {
+      if (outcome && outcome.rest) root.keepUndo(outcome.rest)
       root.pushRedo(entry)
-      if (onDone) onDone(entry)
-    }, onError)
+      if (onDone) onDone(entry, outcome || ({}))
+    }, function (m) {
+      root.keepUndo(entry)
+      if (onError) onError(m)
+    })
   }
 
   function redo(onDone, onError) {
@@ -860,12 +892,25 @@ Item {
       if (onError) onError({ message: "Nothing to redo" })
       return
     }
-    applyForward(entry, function () {
-      var next = undoStack.slice()
-      next.push(entry)
-      undoStack = next
-      if (onDone) onDone(entry)
-    }, onError)
+    applyForward(entry, function (outcome) {
+      root.keepUndo(entry)
+      if (onDone) onDone(entry, outcome || ({}))
+    }, function (m) {
+      root.pushRedo(entry)
+      if (onError) onError(m)
+    })
+  }
+
+  function resultProblem(results) {
+    var list = results || []
+    for (var i = 0; i < list.length; i++)
+      if (list[i] && list[i].ok === false) return String(list[i].message || "failed")
+    return ""
+  }
+
+  function transferProblem(m) {
+    var list = ((m && m.errors) || []).concat((m && m.kept) || [])
+    return list.length > 0 ? String(list[0].message || "failed") : ""
   }
 
   function createdPairs(list) {
@@ -893,7 +938,11 @@ Item {
   function trashNames(m) {
     var out = []
     var results = (m && m.results) || []
-    for (var i = 0; i < results.length; i++) if (results[i].ok && results[i].trashinfo) out.push(String(results[i].trashinfo))
+    for (var i = 0; i < results.length; i++) {
+      var r = results[i]
+      if (r.ok && r.trashinfo && r.trash)
+        out.push({ name: String(r.trashinfo), files: String(r.trash.files), dev: String(r.trash.dev), ino: String(r.trash.ino) })
+    }
     return out
   }
 
@@ -915,78 +964,160 @@ Item {
     }
     var left = order.length
     var back = []
-    var failed = null
+    var moved = {}
+    var problem = ""
     function finish() {
       if (--left > 0) return
+      var rest = made.filter(function (c) { return !moved[String(c.path)] })
+      if (back.length === 0) {
+        if (onError) onError({ message: "Could not undo: " + (problem || "nothing was moved back") })
+        return
+      }
       entry.sources = back
       entry.created = []
-      if (failed && back.length === 0) {
-        if (onError) onError(failed)
-      } else onDone({})
+      var outcome = { left: rest.length, total: made.length, message: problem }
+      if (rest.length > 0) outcome.rest = {
+        kind: "move", sources: rest.map(function (c) { return c.source }), dest: entry.dest, created: rest,
+        label: "Move " + Model.formatCount(rest.length, "item", "items")
+      }
+      onDone(outcome)
     }
     for (var g = 0; g < order.length; g++) {
       request({ op: "move", sources: groups[order[g]], dest: order[g], conflict: "rename" }, {
         onDone: function (m) {
-          back = back.concat(root.createdPairs(m.created).map(function (c) { return c.path }))
+          var pairs = root.createdPairs(m.created)
+          for (var k = 0; k < pairs.length; k++) {
+            moved[pairs[k].source] = true
+            back.push(pairs[k].path)
+          }
+          if (!problem) problem = root.transferProblem(m)
           finish()
         },
         onError: function (m) {
-          failed = m
+          if (!problem) problem = String(m.message || "failed")
           finish()
         }
       })
     }
   }
 
+  function reverseRestore(entry, onDone, onError) {
+    var items = entry.trashinfo || []
+    request({ op: "restore", items: items }, { onDone: function (m) {
+      refreshTrash()
+      var results = (m && m.results) || []
+      var restored = []
+      var rest = []
+      for (var i = 0; i < items.length; i++) {
+        if (results[i] && results[i].ok) restored.push(String(results[i].path))
+        else rest.push(items[i])
+      }
+      var problem = root.resultProblem(results)
+      if (restored.length === 0) {
+        onError({ message: "Could not undo: " + (problem || "nothing was restored") })
+        return
+      }
+      entry.paths = restored
+      var outcome = { left: rest.length, total: items.length, message: problem }
+      if (rest.length > 0) outcome.rest = {
+        kind: "trash", paths: [], trashinfo: rest,
+        label: Model.formatCount(rest.length, "item moved to trash", "items moved to trash")
+      }
+      onDone(outcome)
+    }, onError: onError })
+  }
+
+  function reverseCopy(entry, onDone, onError) {
+    var made = entry.created || []
+    request({ op: "trash", paths: createdPaths(entry) }, { onDone: function (m) {
+      refreshTrash()
+      var results = (m && m.results) || []
+      var gone = []
+      var rest = []
+      for (var i = 0; i < made.length; i++) (results[i] && results[i].ok ? gone : rest).push(made[i])
+      var problem = root.resultProblem(results)
+      if (gone.length === 0) {
+        onError({ message: "Could not undo: " + (problem || "nothing was moved to the trash") })
+        return
+      }
+      entry.created = gone
+      entry.sources = gone.map(function (c) { return c.source })
+      var outcome = { left: rest.length, total: made.length, message: problem }
+      if (rest.length > 0) outcome.rest = {
+        kind: "copy", sources: rest.map(function (c) { return c.source }), dest: entry.dest, created: rest,
+        label: "Copy " + Model.formatCount(rest.length, "item", "items")
+      }
+      onDone(outcome)
+    }, onError: onError })
+  }
+
+  function reverseCreate(entry, onDone, onError) {
+    request({ op: "trash", paths: [entry.path] }, { onDone: function (m) {
+      refreshTrash()
+      var results = (m && m.results) || []
+      if (results[0] && results[0].ok) onDone({})
+      else onError({ message: "Could not undo: " + (root.resultProblem(results) || "it was not moved to the trash") })
+    }, onError: onError })
+  }
+
   function applyReverse(entry, onDone, onError) {
-    if (entry.kind === "trash")
-      request({ op: "restore", items: entry.trashinfo }, { onDone: function (m) {
-        entry.paths = root.okPaths(m)
-        refreshTrash()
-        onDone(m)
-      }, onError: onError })
+    if (entry.kind === "trash") reverseRestore(entry, onDone, onError)
     else if (entry.kind === "rename")
-      request({ op: "rename", path: entry.to, newName: Model.basename(entry.from) }, { onDone: onDone, onError: onError })
-    else if (entry.kind === "move")
-      moveBack(entry, onDone, onError)
-    else if (entry.kind === "copy")
-      request({ op: "trash", paths: createdPaths(entry) }, { onDone: function (m) { refreshTrash(); onDone(m) }, onError: onError })
-    else if (entry.kind === "create")
-      request({ op: "trash", paths: [entry.path] }, { onDone: function (m) { refreshTrash(); onDone(m) }, onError: onError })
+      request({ op: "rename", path: entry.to, newName: Model.basename(entry.from) }, {
+        onDone: function () { onDone({}) }, onError: onError
+      })
+    else if (entry.kind === "move") moveBack(entry, onDone, onError)
+    else if (entry.kind === "copy") reverseCopy(entry, onDone, onError)
+    else if (entry.kind === "create") reverseCreate(entry, onDone, onError)
     else if (onError) onError({ message: "Cannot undo that" })
   }
 
   function applyForward(entry, onDone, onError) {
     if (entry.kind === "trash")
       request({ op: "trash", paths: entry.paths }, { onDone: function (m) {
-        entry.trashinfo = root.trashNames(m)
         refreshTrash()
-        onDone(m)
+        var names = root.trashNames(m)
+        var problem = root.resultProblem(m && m.results)
+        if (names.length === 0) {
+          onError({ message: "Could not redo: " + (problem || "nothing was moved to the trash") })
+          return
+        }
+        var total = (entry.paths || []).length
+        entry.trashinfo = names
+        onDone({ left: total - names.length, total: total, message: problem })
       }, onError: onError })
     else if (entry.kind === "rename")
-      request({ op: "rename", path: entry.from, newName: Model.basename(entry.to) }, { onDone: onDone, onError: onError })
+      request({ op: "rename", path: entry.from, newName: Model.basename(entry.to) }, {
+        onDone: function () { onDone({}) }, onError: onError
+      })
     else if (entry.kind === "move" || entry.kind === "copy")
       request({ op: entry.kind, sources: entry.sources, dest: entry.dest, conflict: "rename" }, { onDone: function (m) {
-        entry.created = root.createdPairs(m.created)
-        onDone(m)
+        var made = root.createdPairs(m.created)
+        var problem = root.transferProblem(m)
+        if (made.length === 0) {
+          onError({ message: "Could not redo: " + (problem || "nothing was done") })
+          return
+        }
+        var total = (entry.sources || []).length
+        entry.created = made
+        onDone({ left: Math.max(0, total - made.length), total: total, message: problem })
       }, onError: onError })
     else if (entry.kind === "create")
       request(entry.linkTarget
         ? { op: "symlink", target: entry.linkTarget, path: entry.path }
-        : { op: entry.isDir ? "mkdir" : "mkfile", path: entry.path }, { onDone: onDone, onError: onError })
+        : { op: entry.isDir ? "mkdir" : "mkfile", path: entry.path }, {
+          onDone: function () { onDone({}) }, onError: onError
+        })
     else if (onError) onError({ message: "Cannot redo that" })
   }
 
   function trashPaths(paths, onDone, onError) {
     return request({ op: "trash", paths: paths }, {
       onDone: function (m) {
-        var names = []
-        var results = m.results || []
-        for (var i = 0; i < results.length; i++)
-          if (results[i].ok && results[i].trashinfo) names.push(results[i].trashinfo)
+        var names = root.trashNames(m)
         if (names.length > 0)
           root.recordUndo({
-            kind: "trash", paths: paths.slice(), trashinfo: names,
+            kind: "trash", paths: root.okPaths(m), trashinfo: names,
             label: Model.formatCount(names.length, "item moved to trash", "items moved to trash")
           })
         refreshTrash()
@@ -1003,27 +1134,60 @@ Item {
     })
   }
 
-  function restoreFromTrash(names, onDone, onError) {
-    return request({ op: "restore", items: names }, {
-      onDone: function (m) { refreshTrash(); if (onDone) onDone(m) },
+  function trashItemsFor(paths) {
+    var items = []
+    for (var i = 0; i < paths.length; i++) {
+      var path = Model.normalizePath(String(paths[i]))
+      var top = Model.trashRootOf(path, trashFilesPath())
+      var found = null
+      for (var r = 0; r < trashRoots.length; r++)
+        if (top !== "" && Model.normalizePath(String(trashRoots[r].files)) === top) found = trashRoots[r]
+      if (!found) return null
+      items.push({ name: Model.basename(path), files: String(found.files), dev: String(found.dev), ino: String(found.ino) })
+    }
+    return items
+  }
+
+  function restoreFromTrash(paths, onDone, onError) {
+    function send(items) {
+      request({ op: "restore", items: items }, {
+        onDone: function (m) { refreshTrash(); if (onDone) onDone(m) },
+        onError: onError
+      })
+    }
+    var items = trashItemsFor(paths)
+    if (items !== null) {
+      send(items)
+      return
+    }
+    request({ op: "trashinfo" }, {
+      onData: function (m) { if (m.t === "trash") root.applyTrashSummary(m) },
+      onDone: function () {
+        var fresh = root.trashItemsFor(paths)
+        if (fresh !== null) send(fresh)
+        else if (onError) onError({ message: "That trash folder is not available" })
+      },
       onError: onError
     })
   }
 
-  function emptyTrash(onDone) {
+  function emptyTrash(onDone, onError) {
     return request({ op: "emptytrash" }, {
-      onDone: function (m) { refreshTrash(); if (onDone) onDone(m) }
+      onDone: function (m) { refreshTrash(); if (onDone) onDone(m) },
+      onError: function (m) { refreshTrash(); if (onError) onError(m) }
     })
+  }
+
+  function applyTrashSummary(m) {
+    trashCount = Number(m.count) || 0
+    trashBytes = Number(m.bytes) || 0
+    trashRoots = m.roots || []
+    syncTrashWatches(m.infoDirs || [])
   }
 
   function refreshTrash() {
     request({ op: "trashinfo" }, {
-      onData: function (m) {
-        if (m.t !== "trash") return
-        root.trashCount = Number(m.count) || 0
-        root.trashBytes = Number(m.bytes) || 0
-        root.syncTrashWatches(m.infoDirs || [])
-      }
+      onData: function (m) { if (m.t === "trash") root.applyTrashSummary(m) }
     })
   }
 
@@ -1057,6 +1221,8 @@ Item {
   function setUiVisible(visible) {
     uiVisible = visible === true
   }
+
+  onUiVisibleChanged: if (uiVisible) refreshDrives()
 
   function refreshDrives() {
     if (_drivesPending) return
@@ -1280,11 +1446,40 @@ Item {
     return id
   }
 
-  function transcodePaths(paths, onDone, onError) {
-    return request({ op: "transcode", paths: paths }, {
-      onDone: function (m) { if (onDone) onDone(m) },
-      onError: function (m) { if (onError) onError(m) }
+  function readText(path, onDone, onError) {
+    var reply = null
+    return request({ op: "readtext", path: String(path) }, {
+      onData: function (m) { if (m.t === "text") reply = m },
+      onDone: function () { if (reply && onDone) onDone(reply) },
+      onError: onError
     })
+  }
+
+  function reportUnsavedEdit(name, m) {
+    var why = m && m.code === "ECONFLICT"
+      ? (m.message === "deleted" ? "it was deleted on disk" : "it changed on disk")
+      : String((m && m.message) || "unknown error")
+    Quickshell.execDetached(["notify-send", "-a", "Omafile", "Could not save " + name,
+      "Auto save stopped because " + why + ". Your last changes were not saved."])
+  }
+
+  function writeText(path, text, expect, force, crlf, bom, onDone, onError) {
+    return request({ op: "writetext", path: String(path), text: String(text), expect: expect || ({}),
+      force: force === true, crlf: crlf === true, bom: bom === true }, { onDone: onDone, onError: onError })
+  }
+
+  function findDuplicates(root, path, hidden, onProgress, onDone, onError) {
+    var body = { op: "duplicates", root: String(root), hidden: hidden === true }
+    if (path) body.path = String(path)
+    return request(body, {
+      onData: function (m) { if (m.t === "progress" && onProgress) onProgress(m) },
+      onDone: onDone,
+      onError: onError
+    })
+  }
+
+  function transcodePaths(paths, onDone, onError) {
+    return request({ op: "transcode", paths: paths }, { onDone: onDone, onError: onError })
   }
 
   function extractArchive(path, onDone, onError) {
@@ -1330,31 +1525,63 @@ Item {
   }
 
   function openExternallyFiles(paths) {
-    var list = [];
-    for (var i = 0; i < paths.length; i++)
-      if (paths[i]) list.push(String(paths[i]));
-    if (list.length === 0) return;
-    if (list.length === 1) {
-      Quickshell.execDetached(["gio", "open", list[0]]);
-      return;
+    var list = []
+    for (var i = 0; i < paths.length; i++) list.push(String(paths[i]))
+    if (list.length < 2) {
+      for (var j = 0; j < list.length; j++) openExternally(list[j])
+      return
     }
-    // `gio open p1 p2 ...` spawns the default app once per file (stacked
-    // windows). Launch the app a single time with the whole selection, the
-    // way Nautilus does; fall back to the per-file launch if that fails.
-    request({ op: "openfiles", paths: list }, {
-      onError: function () {
-        var argv = ["gio", "open"]
-        for (var j = 0; j < list.length; j++) argv.push(list[j])
-        Quickshell.execDetached(argv)
-      }
+    var handlers = ({})
+    var left = list.length
+    var settle = function () {
+      left--
+      if (left === 0) root.launchByHandler(list, handlers)
+    }
+    for (var k = 0; k < list.length; k++) root.requestHandler(list[k], handlers, settle)
+  }
+
+  function requestHandler(path, handlers, settle) {
+    return request({ op: "opener", path: path }, {
+      onData: function (m) { if (m.t === "opener") handlers[path] = String(m.handler || "") },
+      onDone: settle,
+      onError: settle
     })
   }
 
-  function openWithFiles(command, paths, inTerminal) {
-    var argv = Model.expandFieldCodesMulti(command, paths)
-    if (argv.length === 0) return
-    if (inTerminal) argv = ["xdg-terminal-exec"].concat(argv)
-    Quickshell.execDetached(argv)
+  function appCommand(app) {
+    if (!app) return []
+    var exec = Model.tokenizeCommand(String(app.execString || ""))
+    if (exec.length > 0) return exec
+    return Array.prototype.slice.call(app.command || [])
+  }
+
+  function launchByHandler(list, handlers) {
+    var groups = ({})
+    var order = []
+    for (var i = 0; i < list.length; i++) {
+      var id = String(handlers[list[i]] || "").replace(/\.desktop$/, "")
+      var app = id ? DesktopEntries.byId(id) : null
+      var command = appCommand(app)
+      if (command.length === 0) {
+        openExternally(list[i])
+        continue
+      }
+      if (!groups[id]) {
+        groups[id] = { command: command, terminal: app.runInTerminal === true, paths: [] }
+        order.push(id)
+      }
+      groups[id].paths.push(list[i])
+    }
+    for (var g = 0; g < order.length; g++) {
+      var group = groups[order[g]]
+      openWith(group.command, group.paths, group.terminal)
+    }
+  }
+
+  function openWith(command, paths, inTerminal) {
+    var launches = Model.expandFieldCodesMulti(command, paths)
+    for (var i = 0; i < launches.length; i++)
+      Quickshell.execDetached(inTerminal ? ["xdg-terminal-exec"].concat(launches[i]) : launches[i])
   }
 
   function setDefaultApp(path, desktopId, onDone, onError) {
@@ -1368,7 +1595,7 @@ Item {
     })
   }
 
-  function runCommandOnFiles(text, paths) {
+  function runCommandOn(text, paths) {
     var argv = Model.tokenizeCommand(text)
     if (argv.length === 0) return false
     for (var i = 0; i < paths.length; i++) argv.push(String(paths[i]))
@@ -1385,8 +1612,6 @@ Item {
   }
 
   function launchWhenReachable(path, launch, onFail) {
-    // A network folder can be slow to answer; a terminal spawned before the
-    // path is reachable fails silently, so wait until it stats.
     if (!isGvfsPath(path)) { launch(); return }
     var deadline = Date.now() + 10000
     function probe() {
@@ -1400,37 +1625,103 @@ Item {
     probe()
   }
 
+  function terminalArgv(path, command) {
+    if (isGvfsPath(path)) {
+      var script = command ? "cd \"$1\" && exec bash -c \"$2\"" : "cd \"$1\" && exec \"${SHELL:-bash}\""
+      var argv = ["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--", "sh", "-c", script, "omafile", path]
+      return command ? argv.concat([command]) : argv
+    }
+    var local = ["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--dir=" + path]
+    return command ? local.concat(["bash", "-c", command]) : local
+  }
+
   function openTerminal(path, onFail) {
     var configured = String(settingNow("terminal", "") || "").trim()
-    var remote = isGvfsPath(path)
-    function launch() {
+    launchWhenReachable(path, function () {
       if (configured) Quickshell.execDetached(["sh", "-c", "cd \"$1\" && " + configured, "omafile", path])
-      else if (remote) Quickshell.execDetached(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--", "sh", "-c", "cd \"$1\" && exec \"${SHELL:-bash}\"", "omafile", path])
-      else Quickshell.execDetached(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--dir=" + path])
-    }
-    launchWhenReachable(path, launch, onFail)
+      else Quickshell.execDetached(terminalArgv(path, ""))
+    }, onFail)
   }
 
   function openAgent(path, onFail) {
-    var agent = agentCommand || "claude"
-    var remote = isGvfsPath(path)
-    function launch() {
-      if (remote) Quickshell.execDetached(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--", "sh", "-c", "cd \"$1\" && exec bash -c \"$2\"", "omafile", path, agent + "; exec bash"])
-      else Quickshell.execDetached(["setsid", "uwsm-app", "--", "xdg-terminal-exec", "--dir=" + path, "bash", "-c", agent + "; exec bash"])
+    if (!agentCommand) return
+    var command = agentCommand + "; exec bash"
+    launchWhenReachable(path, function () { Quickshell.execDetached(terminalArgv(path, command)) }, onFail)
+  }
+
+  property string omarchyEditor: "nvim"
+  property string omarchyAgent: ""
+  property bool omarchyAgentFound: false
+  property var programsFound: ({})
+  readonly property var editorApps: Model.knownEditors.filter(function (e) { return root.programsFound[e.id] === true })
+  readonly property string editorChoice: String(settingNow("editorChoice", "") || "")
+  readonly property string editorCommand: String(settingNow("editor", "") || "").trim()
+
+  function refreshDefaults() {
+    return request({ op: "defaults", names: Model.knownEditors.map(function (e) { return e.id }) }, {
+      onData: function (m) {
+        if (m.t !== "defaults") return
+        root.omarchyEditor = String(m.editor || "nvim")
+        root.omarchyAgent = String(m.agent || "")
+        root.omarchyAgentFound = m.agentFound === true
+        root.programsFound = m.found || ({})
+      }
+    })
+  }
+
+  function checkProgram(command, onResult) {
+    var program = Model.commandProgram(command)
+    if (!program) {
+      Qt.callLater(function () { onResult(false) })
+      return 0
     }
-    launchWhenReachable(path, launch, onFail)
+    var found = false
+    return request({ op: "defaults", names: [program] }, {
+      onData: function (m) { if (m.t === "defaults" && m.found) found = m.found[program] === true },
+      onDone: function () { onResult(found) },
+      onError: function () { onResult(false) }
+    })
   }
 
-  function openEditor(path) {
-    var configured = String(settingNow("editor", "") || "").trim()
-    if (configured) Quickshell.execDetached(["sh", "-c", configured + " \"$1\"", "omafile", path])
-    else Quickshell.execDetached(["omarchy-launch-editor", path])
+  function editorPlan(onPlan) {
+    if (editorChoice === "omarchy" || editorChoice === "omafile") {
+      var mode = editorChoice
+      Qt.callLater(function () { onPlan({ mode: mode }) })
+      return
+    }
+    var command = editorCommand
+    if (!command) {
+      Qt.callLater(function () { onPlan({ ask: true, error: "" }) })
+      return
+    }
+    checkProgram(command, function (found) {
+      onPlan(found ? { mode: "own", command: command } : { ask: true, error: command })
+    })
   }
 
-  function openEditorFiles(paths) {
-    var configured = String(settingNow("editor", "") || "").trim()
-    if (configured) Quickshell.execDetached(["sh", "-c", configured + " \"$@\"", "omafile"].concat(paths))
-    else Quickshell.execDetached(["omarchy-launch-editor"].concat(paths))
+  function launchEditor(plan, paths) {
+    var list = []
+    for (var i = 0; i < paths.length; i++) list.push(String(paths[i]))
+    if (list.length === 0 || !plan) return
+    if (plan.mode === "omarchy" || plan.mode === "omafile") {
+      Quickshell.execDetached(["omarchy-launch-editor"].concat(list))
+      return
+    }
+    var command = String(plan.command || "").trim()
+    if (!command) return
+    var script = ["sh", "-c", command + " \"$@\"", "omafile"].concat(list)
+    if (Model.editorInTerminal(command))
+      Quickshell.execDetached(["omarchy-launch-tui", "--app-id=org.omarchy." + Model.commandName(command)].concat(script))
+    else
+      Quickshell.execDetached(["setsid", "uwsm-app", "--"].concat(script))
+  }
+
+  function setOmarchyEditor(id) {
+    var known = Model.knownEditor(String(id || ""))
+    if (!known || !known.omarchy) return false
+    Quickshell.execDetached(["omarchy-default-editor", known.id])
+    omarchyEditor = known.id
+    return true
   }
 
   function copyToClipboardText(text) {
@@ -1862,6 +2153,7 @@ Item {
         helperStable.restart()
         Qt.callLater(root.drainQueue)
         Qt.callLater(root.refreshBookmarks)
+        Qt.callLater(root.refreshDefaults)
         if (root.helperRestarts > 0) Qt.callLater(root.refreshTrash)
       } else {
         root.helperReady = false
@@ -1885,9 +2177,10 @@ Item {
   }
 
   property bool claudeAvailable: false
-  readonly property string agentCommand: String(settingNow("agent", "") || "").trim()
-  readonly property string agentName: agentCommand ? (Model.commandName(agentCommand) || agentCommand) : "Claude Code"
-  readonly property bool agentAvailable: agentCommand !== "" || claudeAvailable
+  readonly property var agent: Model.agentChoice(settingNow("agent", ""), omarchyAgent, omarchyAgentFound, claudeAvailable)
+  readonly property string agentCommand: agent.command
+  readonly property string agentName: agent.name
+  readonly property bool agentAvailable: agentCommand !== ""
 
   property Process claudeCheck: Process {
     command: ["sh", "-c", "command -v claude"]

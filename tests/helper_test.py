@@ -5,7 +5,9 @@ import os
 import queue
 import shlex
 import shutil
+import signal
 import stat
+import struct
 import pwd
 import grp
 import subprocess
@@ -16,6 +18,7 @@ import time
 import unittest
 import urllib.parse
 import zipfile
+import zlib
 from unittest import mock
 
 HELPER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "omafile-helper")
@@ -132,6 +135,10 @@ class HelperTestCase(unittest.TestCase):
     def terminal(self, msgs):
         return msgs[-1]
 
+    def pin(self, target):
+        msgs = self.helper.call({"id": self.next_id(), "op": "stat", "paths": [target], "pin": True})
+        return [m for m in msgs if m["t"] == "stat"][0]["items"][0]["pin"]
+
 def is_root():
     return os.getuid() == 0
 
@@ -241,7 +248,7 @@ class PermissionTests(HelperTestCase):
             f.write("x")
         os.chmod(target, 0o644)
         msgs = self.helper.call({"id": self.next_id(), "op": "chmod", "path": target,
-                                 "set": 0o111, "clear": 0o022})
+                                 "set": 0o111, "clear": 0o022, "pin": self.pin(target)})
         self.assertEqual(msgs[-1]["t"], "done")
         self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o755 & ~0o022 | 0o644 & 0o4)
 
@@ -253,7 +260,7 @@ class PermissionTests(HelperTestCase):
             f.write("x")
         os.chmod(inner, 0o640)
         self.helper.call({"id": self.next_id(), "op": "chmod", "path": folder,
-                          "set": 0o004, "clear": 0, "recursive": True})
+                          "set": 0o004, "clear": 0, "recursive": True, "pin": self.pin(folder)})
         self.assertEqual(stat.S_IMODE(os.stat(inner).st_mode), 0o644)
 
     def test_chmod_rejects_missing_masks(self):
@@ -265,7 +272,8 @@ class PermissionTests(HelperTestCase):
         with open(target, "w") as f:
             f.write("x")
         user = pwd.getpwuid(os.geteuid()).pw_name
-        msgs = self.helper.call({"id": self.next_id(), "op": "chown", "path": target, "owner": user})
+        msgs = self.helper.call({"id": self.next_id(), "op": "chown", "path": target, "owner": user,
+                                 "pin": self.pin(target)})
         self.assertEqual(msgs[-1]["t"], "done")
 
     def test_chown_unknown_user_fails(self):
@@ -273,7 +281,7 @@ class PermissionTests(HelperTestCase):
         with open(target, "w") as f:
             f.write("x")
         msgs = self.helper.call({"id": self.next_id(), "op": "chown", "path": target,
-                                 "owner": "no-such-user-here"})
+                                 "owner": "no-such-user-here", "pin": self.pin(target)})
         self.assertEqual(msgs[-1]["code"], "EINVAL")
 
     def test_opener_reports_mime(self):
@@ -366,7 +374,7 @@ class PermissionTests(HelperTestCase):
         os.chmod(self.path("tree", "inner.txt"), 0o600)
         os.symlink(outside, self.path("tree", "link"))
         msgs = self.helper.call({"id": self.next_id(), "op": "chmod", "path": self.path("tree"),
-                                 "set": 0o044, "clear": 0, "recursive": True})
+                                 "set": 0o044, "clear": 0, "recursive": True, "pin": self.pin(self.path("tree"))})
         self.assertEqual(msgs[-1]["t"], "done")
         self.assertEqual(stat.S_IMODE(os.stat(self.path("tree", "inner.txt")).st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o600)
@@ -384,6 +392,13 @@ class PermissionTests(HelperTestCase):
         ident = [m for m in msgs if m["t"] == "identity"][0]
         self.assertEqual(ident["uid"], os.geteuid())
         self.assertIn(grp.getgrgid(os.getegid()).gr_name, ident["groups"])
+
+    def test_identity_lists_every_account_and_group(self):
+        msgs = self.helper.call({"id": self.next_id(), "op": "identity"})
+        reply = [m for m in msgs if m["t"] == "identity"][0]
+        self.assertIn(pwd.getpwuid(os.geteuid()).pw_name, reply["allUsers"])
+        self.assertIn(grp.getgrgid(os.getegid()).gr_name, reply["allGroups"])
+        self.assertEqual(sorted(set(reply["allGroups"])), reply["allGroups"])
 
 FAKE_PKEXEC = """#!/usr/bin/env python3
 import json
@@ -421,11 +436,234 @@ def spare_group():
     return others[0] if others else None
 
 
-class PrivilegedOwnershipTests(HelperTestCase):
-    def pin(self, target):
-        msgs = self.helper.call({"id": self.next_id(), "op": "stat", "paths": [target], "pin": True})
-        return [m for m in msgs if m["t"] == "stat"][0]["items"][0]["pin"]
+class HeldItemChangeTests(HelperTestCase):
+    def file(self, name, data="x", mode=0o640):
+        target = self.path(name)
+        with open(target, "w") as f:
+            f.write(data)
+        os.chmod(target, mode)
+        return target
 
+    def mode(self, name):
+        return stat.S_IMODE(os.lstat(self.path(name)).st_mode)
+
+    def replace(self, name, data="replacement", mode=0o600):
+        os.rename(self.path(name), self.path("shown-" + name))
+        if mode is None:
+            os.makedirs(self.path(name))
+            return self.path(name)
+        return self.file(name, data, mode)
+
+    def chmod(self, target, pin, **extra):
+        req = {"id": self.next_id(), "op": "chmod", "path": target, "set": 0o004, "clear": 0, "pin": pin}
+        req.update(extra)
+        return self.terminal(self.helper.call(req))
+
+    def test_a_permission_change_without_the_held_item_is_refused(self):
+        target = self.file("mine.txt")
+        err = self.terminal(self.helper.call({"id": self.next_id(), "op": "chmod", "path": target,
+                                              "set": 0o004, "clear": 0}))
+        self.assertEqual(err["code"], "EINVAL")
+        self.assertEqual(self.mode("mine.txt"), 0o640)
+
+    def test_a_permission_change_for_a_replaced_item_is_refused(self):
+        target = self.file("mine.txt")
+        pin = self.pin(target)
+        self.replace("mine.txt")
+        err = self.chmod(target, pin)
+        self.assertEqual(err["code"], "ESTALE")
+        self.assertEqual(err["message"], "the item changed since Properties showed it")
+        self.assertEqual(self.mode("mine.txt"), 0o600, "the replacement is left alone")
+        self.assertEqual(self.mode("shown-mine.txt"), 0o640)
+
+    def test_a_permission_change_for_a_released_item_is_refused(self):
+        target = self.file("mine.txt")
+        pin = self.pin(target)
+        self.helper.call({"id": self.next_id(), "op": "unpin", "pin": pin})
+        self.assertEqual(self.chmod(target, pin)["code"], "ESTALE")
+        self.assertEqual(self.mode("mine.txt"), 0o640)
+
+    def test_a_permission_change_lands_on_the_held_item(self):
+        target = self.file("mine.txt")
+        done = self.chmod(target, self.pin(target))
+        self.assertEqual(done["t"], "done")
+        self.assertEqual(done["changed"], 1)
+        self.assertEqual(self.mode("mine.txt"), 0o644)
+
+    def test_bits_are_put_back_on_the_held_item_after_a_replace(self):
+        target = self.file("mine.txt")
+        pin = self.pin(target)
+        self.assertEqual(self.chmod(target, pin)["t"], "done")
+        self.assertEqual(self.mode("mine.txt"), 0o644)
+        self.replace("mine.txt")
+        done = self.terminal(self.helper.call({"id": self.next_id(), "op": "chmod", "path": target,
+                                               "set": 0, "clear": 0o004, "pin": pin, "restore": True}))
+        self.assertEqual(done["t"], "done")
+        self.assertEqual(self.mode("shown-mine.txt"), 0o640, "the item that was changed gets its bits back")
+        self.assertEqual(self.mode("mine.txt"), 0o600, "the replacement is left alone")
+
+    def test_bits_are_put_back_on_the_item_itself_only(self):
+        os.makedirs(self.path("tree"))
+        self.file("tree/inner.txt")
+        err = self.chmod(self.path("tree"), self.pin(self.path("tree")), restore=True, recursive=True)
+        self.assertEqual(err["code"], "EINVAL")
+        self.assertEqual(self.mode("tree/inner.txt"), 0o640)
+
+    def test_a_tree_change_for_a_replaced_folder_is_refused(self):
+        os.makedirs(self.path("tree"))
+        self.file("tree/inner.txt")
+        pin = self.pin(self.path("tree"))
+        self.replace("tree", mode=None)
+        self.file("tree/decoy.txt")
+        err = self.chmod(self.path("tree"), pin, recursive=True)
+        self.assertEqual(err["code"], "ESTALE")
+        self.assertEqual(self.mode("tree/decoy.txt"), 0o640)
+        self.assertEqual(self.mode("shown-tree/inner.txt"), 0o640)
+
+    def test_a_tree_change_walks_the_held_folder(self):
+        os.makedirs(self.path("tree", "sub"))
+        self.file("tree/sub/inner.txt")
+        self.file("outside.txt")
+        os.symlink(self.path("outside.txt"), self.path("tree", "link"))
+        done = self.chmod(self.path("tree"), self.pin(self.path("tree")), recursive=True)
+        self.assertEqual(done["t"], "done")
+        self.assertEqual(self.mode("tree/sub/inner.txt"), 0o644)
+        self.assertEqual(self.mode("outside.txt"), 0o640, "links are not followed")
+
+    def test_an_ownership_change_without_the_held_item_is_refused(self):
+        target = self.file("mine.txt")
+        err = self.terminal(self.helper.call({"id": self.next_id(), "op": "chown", "path": target,
+                                              "group": str(os.getegid())}))
+        self.assertEqual(err["code"], "EINVAL")
+
+    def test_an_ownership_change_for_a_replaced_item_is_refused(self):
+        group = spare_group()
+        target = self.file("mine.txt")
+        pin = self.pin(target)
+        self.replace("mine.txt")
+        err = self.terminal(self.helper.call({"id": self.next_id(), "op": "chown", "path": target,
+                                              "group": str(os.getegid() if group is None else group),
+                                              "pin": pin}))
+        self.assertEqual(err["code"], "ESTALE")
+        self.assertEqual(os.lstat(target).st_gid, os.getegid(), "the replacement is left alone")
+
+    def test_an_ownership_change_lands_on_the_held_item(self):
+        group = spare_group()
+        if group is None:
+            self.skipTest("needs a second group")
+        target = self.file("mine.txt")
+        done = self.terminal(self.helper.call({"id": self.next_id(), "op": "chown", "path": target,
+                                               "group": str(group), "pin": self.pin(target)}))
+        self.assertEqual(done["t"], "done")
+        self.assertEqual(os.lstat(target).st_gid, group)
+
+    def test_an_ownership_change_for_a_link_is_refused(self):
+        self.file("real.txt")
+        os.symlink(self.path("real.txt"), self.path("link"))
+        err = self.terminal(self.helper.call({"id": self.next_id(), "op": "chown", "path": self.path("link"),
+                                              "group": str(os.getegid()), "pin": self.pin(self.path("link"))}))
+        self.assertEqual(err["code"], "EINVAL")
+
+    def links_of_every_kind(self):
+        os.makedirs(self.path("real"))
+        os.chmod(self.path("real"), 0o750)
+        self.file("real.txt")
+        os.mkfifo(self.path("fifo"))
+        os.chmod(self.path("fifo"), 0o640)
+        links = {"dirlink": "real", "filelink": "real.txt", "broken": "missing", "fifolink": "fifo"}
+        for name, target in links.items():
+            os.symlink(self.path(target), self.path(name))
+        return sorted(links)
+
+    def test_a_permission_change_for_a_link_of_any_kind_is_refused(self):
+        for name in self.links_of_every_kind():
+            for recursive in (False, True):
+                err = self.chmod(self.path(name), self.pin(self.path(name)), recursive=recursive)
+                self.assertEqual(err["t"], "error", name)
+                self.assertEqual(err["code"], "EINVAL", name)
+                self.assertEqual(err["message"], "a link is not changed here, open its target instead")
+        self.assertEqual(self.mode("real"), 0o750)
+        self.assertEqual(self.mode("real.txt"), 0o640)
+        self.assertEqual(self.mode("fifo"), 0o640)
+
+    def test_a_permission_change_after_the_bits_changed_is_refused(self):
+        target = self.file("mine.txt")
+        pin = self.pin(target)
+        os.chmod(target, 0o600)
+        err = self.chmod(target, pin)
+        self.assertEqual(err["code"], "ESTALE")
+        self.assertEqual(err["message"], "the permissions changed since Properties showed them")
+        self.assertEqual(self.mode("mine.txt"), 0o600)
+        os.makedirs(self.path("tree"))
+        self.file("tree/inner.txt")
+        pin = self.pin(self.path("tree"))
+        os.chmod(self.path("tree"), 0o700)
+        self.assertEqual(self.chmod(self.path("tree"), pin, recursive=True)["code"], "ESTALE")
+        self.assertEqual(self.mode("tree/inner.txt"), 0o640)
+
+    def tree(self):
+        for folder in ("tree/a/deep", "tree/b"):
+            os.makedirs(self.path(folder))
+        for folder in ("tree", "tree/a", "tree/a/deep", "tree/b"):
+            os.chmod(self.path(folder), 0o755)
+        for name in ("tree/a/one", "tree/a/deep/two", "tree/b/three"):
+            self.file(name, mode=0o600)
+
+    def test_a_tree_change_that_takes_away_read_and_search_reaches_everything(self):
+        self.tree()
+        done = self.terminal(self.helper.call({"id": self.next_id(), "op": "chmod", "path": self.path("tree"),
+                                               "set": 0, "clear": 0o500, "recursive": True,
+                                               "pin": self.pin(self.path("tree"))}))
+        self.assertEqual(done["t"], "done", done)
+        self.assertEqual(done["changed"], 7)
+        self.assertEqual(done["skipped"], 0)
+        for folder in ("tree", "tree/a", "tree/a/deep", "tree/b"):
+            self.assertEqual(stat.S_IMODE(os.lstat(self.path(folder)).st_mode), 0o255, folder)
+            os.chmod(self.path(folder), 0o755)
+        for name in ("tree/a/one", "tree/a/deep/two", "tree/b/three"):
+            self.assertEqual(self.mode(name), 0o200, name)
+
+    def test_a_tree_change_names_the_folders_it_could_not_open(self):
+        self.tree()
+        os.chmod(self.path("tree", "a"), 0o300)
+        done = self.terminal(self.helper.call({"id": self.next_id(), "op": "chmod", "path": self.path("tree"),
+                                               "set": 0o044, "clear": 0, "recursive": True,
+                                               "pin": self.pin(self.path("tree"))}))
+        self.assertEqual(done["t"], "done", done)
+        self.assertEqual(done["skipped"], 1)
+        self.assertEqual(done["skippedPaths"], [self.path("tree", "a")])
+        self.assertEqual(self.mode("tree/b/three"), 0o644)
+        os.chmod(self.path("tree", "a"), 0o700)
+        self.assertEqual(self.mode("tree/a/one"), 0o600, "what is inside is left as it was")
+
+    def test_an_ownership_change_of_a_tree_names_the_folders_it_could_not_open(self):
+        self.tree()
+        os.chmod(self.path("tree", "a"), 0o300)
+        done = self.terminal(self.helper.call({"id": self.next_id(), "op": "chown", "path": self.path("tree"),
+                                               "group": str(os.getegid()), "recursive": True,
+                                               "pin": self.pin(self.path("tree"))}))
+        self.assertEqual(done["t"], "done", done)
+        self.assertEqual(done["skipped"], 1)
+        self.assertEqual(done["skippedPaths"], [self.path("tree", "a")])
+        os.chmod(self.path("tree", "a"), 0o755)
+
+    def test_a_tree_change_gives_the_special_bits_only_where_they_belong(self):
+        os.makedirs(self.path("tree", "sub"))
+        os.chmod(self.path("tree"), 0o755)
+        os.chmod(self.path("tree", "sub"), 0o755)
+        self.file("tree/tool", mode=0o755)
+        self.file("tree/sub/inner", mode=0o644)
+        done = self.terminal(self.helper.call({"id": self.next_id(), "op": "chmod", "path": self.path("tree"),
+                                               "set": 0o7020, "clear": 0, "recursive": True,
+                                               "pin": self.pin(self.path("tree"))}))
+        self.assertEqual(done["t"], "done", done)
+        self.assertEqual(self.mode("tree"), 0o7775, "the folder itself gets what was chosen")
+        self.assertEqual(self.mode("tree/sub"), 0o3775, "a folder inside never gets setuid")
+        self.assertEqual(self.mode("tree/tool"), 0o775, "a file inside gets none of the special bits")
+        self.assertEqual(self.mode("tree/sub/inner"), 0o664)
+
+
+class PrivilegedOwnershipTests(HelperTestCase):
     def swap(self):
         for top in ("mine", "victim"):
             os.makedirs(self.path(top, "dir", "in"))
@@ -469,9 +707,44 @@ class PrivilegedOwnershipTests(HelperTestCase):
         gid = self.chown_during_a_swap("f.txt")
         self.assertEqual(self.checked_gids("f.txt"), [gid])
 
-    def test_a_folder_swapped_during_the_prompt_does_not_redirect_a_link(self):
-        gid = self.chown_during_a_swap("link")
-        self.assertEqual(self.checked_gids("link"), [gid])
+    def test_an_authenticated_change_of_a_link_is_refused_before_any_prompt(self):
+        self.fake()
+        os.makedirs(self.path("real"))
+        self.file("real.txt")
+        os.symlink(self.path("real"), self.path("dirlink"))
+        os.symlink(self.path("real.txt"), self.path("filelink"))
+        os.symlink(self.path("missing"), self.path("broken"))
+        for name in ("dirlink", "filelink", "broken"):
+            msgs = self.helper.call({"id": self.next_id(), "op": "chown", "path": self.path(name),
+                                     "group": str(os.getegid()), "privileged": True,
+                                     "pin": self.pin(self.path(name))})
+            err = self.terminal(msgs)
+            self.assertEqual(err["code"], "EINVAL", name)
+            self.assertEqual(err["message"], "a link is not changed here, open its target instead")
+        self.assertFalse(os.path.exists(self.log), "pkexec was never asked")
+
+    def guard(self, target):
+        msgs = self.helper.call({"id": self.next_id(), "op": "guard", "path": target})
+        self.assertEqual(self.terminal(msgs)["t"], "done", msgs)
+        return [m for m in msgs if m["t"] == "guard"][0]["folder"]
+
+    def test_the_folder_guard_names_the_first_folder_others_can_change(self):
+        os.makedirs(self.path("open", "inner"))
+        target = self.file("open/inner/mine.txt")
+        self.assertIsNone(self.guard(target))
+        os.chmod(self.path("open"), 0o777)
+        self.assertEqual(self.guard(target), os.path.realpath(self.path("open")))
+        os.chmod(self.path("open"), 0o1777)
+        self.assertIsNone(self.guard(target), "a sticky folder is one we control")
+
+    def test_the_folder_guard_checks_the_folders_a_link_leads_through(self):
+        os.makedirs(self.path("shared"))
+        self.file("shared/mine.txt")
+        os.symlink(self.path("shared"), self.path("via"))
+        os.chmod(self.path("shared"), 0o777)
+        self.assertEqual(self.guard(self.path("via", "mine.txt")), os.path.realpath(self.path("shared")))
+        os.chmod(self.path("shared"), 0o755)
+        self.assertIsNone(self.guard(self.path("via", "mine.txt")), "the link's own bits do not count")
 
     def test_a_folder_swapped_during_the_prompt_does_not_redirect_a_folder(self):
         gid = self.chown_during_a_swap("dir")
@@ -611,8 +884,11 @@ class PrivilegedOwnershipTests(HelperTestCase):
                       "the current owner comes from the item's own handle")
 
     def test_a_missing_path_still_reports_enoent(self):
-        msgs = self.helper.call({"id": self.next_id(), "op": "chown", "path": self.path("gone.txt"),
-                                 "owner": str(os.geteuid())})
+        target = self.file("gone.txt")
+        pin = self.pin(target)
+        os.unlink(target)
+        msgs = self.helper.call({"id": self.next_id(), "op": "chown", "path": target,
+                                 "owner": str(os.geteuid()), "pin": pin})
         self.assertEqual(self.terminal(msgs)["code"], "ENOENT")
 
     def test_a_missing_path_reports_enoent_on_the_privileged_route_too(self):
@@ -1059,6 +1335,273 @@ class PollWatchTests(HelperTestCase):
         self.assertIsNotNone(changed, "poll watch reported a change")
         self.assertEqual(changed["names"], ["grow.bin", "new.txt"])
         self.helper.send({"id": self.next_id(), "op": "unwatch", "path": self.root})
+
+class GvfsTests(HelperTestCase):
+    def setUp(self):
+        super().setUp()
+        self.helper.close()
+        self.share = self.path("gvfs", "smb-share:server=nas,share=media")
+        os.makedirs(os.path.join(self.share, "sub"))
+        with open(os.path.join(self.share, "a.txt"), "w") as f:
+            f.write("hello")
+        os.symlink("a.txt", os.path.join(self.share, "link"))
+        self.helper = Helper(env={"XDG_RUNTIME_DIR": self.root}, overrides={"force_poll": True})
+
+    def test_gvfs_listing_skips_the_per_entry_stat(self):
+        msgs = self.helper.call({"id": self.next_id(), "op": "list", "path": self.share, "hidden": False})
+        entries = {e[0]: e for m in msgs if m["t"] == "entries" for e in m["c"]}
+        self.assertEqual(entries["a.txt"][1:4], ["f", 0, 0])
+        self.assertEqual(entries["sub"][1:4], ["d", 0, 0])
+        self.assertEqual(entries["link"][1], "l")
+        self.assertEqual(self.terminal(msgs)["total"], 3)
+        local = self.helper.call({"id": self.next_id(), "op": "list", "path": self.root, "hidden": False})
+        gvfs = [e for m in local if m["t"] == "entries" for e in m["c"] if e[0] == "gvfs"][0]
+        self.assertNotEqual(gvfs[3], 0)
+
+    def test_gvfs_poll_compares_names_only(self):
+        req = self.next_id()
+        self.helper.send({"id": req, "op": "watch", "path": self.share})
+        time.sleep(2.3)
+        with open(os.path.join(self.share, "a.txt"), "a") as f:
+            f.write("edited in place")
+        time.sleep(2.5)
+        with open(os.path.join(self.share, "new.txt"), "w") as f:
+            f.write("n")
+        deadline = time.time() + 6
+        changed = None
+        while time.time() < deadline and changed is None:
+            try:
+                obj = self.helper.q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if obj.get("id") == req and obj.get("t") == "changed":
+                changed = obj
+        self.assertIsNotNone(changed)
+        self.assertEqual(changed["names"], ["new.txt"])
+        self.helper.send({"id": self.next_id(), "op": "unwatch", "path": self.share})
+
+class FolderConflictTests(HelperTestCase):
+    def write(self, spec):
+        for name, text in spec.items():
+            path = self.path(name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+
+    def read(self, name):
+        with open(self.path(name)) as f:
+            return f.read()
+
+    def run_job(self, op, sources, dest, answers):
+        req = self.next_id()
+        self.helper.send({"id": req, "op": op, "sources": [self.path(s) for s in sources], "dest": self.path(dest), "conflict": "ask"})
+        answers = list(answers)
+        asked = []
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                msg = self.helper.q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if msg.get("id") != req:
+                continue
+            if msg["t"] == "conflict":
+                asked.append(("folders " if msg["folders"] else "") + os.path.basename(msg["dest"]))
+                action = answers.pop(0)
+                self.helper.send({"id": req, "op": "resolve", "action": action.rstrip("*"), "applyAll": action.endswith("*"), "seq": msg["seq"]})
+            elif msg["t"] in ("done", "error"):
+                return asked, msg
+        self.fail("the job did not finish")
+
+    def two_folders(self):
+        self.write({"s/a/one": "src", "s/a/both": "src", "s/a/sub/deep": "src",
+                    "d/a/two": "dst", "d/a/both": "dst", "d/a/sub/keep": "dst"})
+
+    def test_merge_copies_into_the_folder_and_asks_only_about_clashes(self):
+        self.two_folders()
+        asked, end = self.run_job("copy", ["s/a"], "d", ["merge", "overwrite"])
+        self.assertEqual(asked, ["folders a", "both"], "the nested folder does not ask again")
+        self.assertEqual((self.read("d/a/both"), self.read("d/a/two"), self.read("d/a/one")), ("src", "dst", "src"))
+        self.assertEqual((self.read("d/a/sub/deep"), self.read("d/a/sub/keep")), ("src", "dst"))
+        self.assertEqual(self.read("s/a/both"), "src")
+        self.assertEqual(end["created"], [], "merged folders stay out of undo")
+
+    def test_merge_on_a_move_empties_the_source_folder(self):
+        self.two_folders()
+        asked, end = self.run_job("move", ["s/a"], "d", ["merge", "overwrite"])
+        self.assertEqual(asked, ["folders a", "both"])
+        self.assertEqual(self.read("d/a/both"), "src")
+        self.assertEqual(self.read("d/a/sub/keep"), "dst")
+        self.assertFalse(os.path.exists(self.path("s/a")))
+        self.assertEqual(end["errors"], [])
+
+    def test_merge_keeps_the_existing_folders_mode_and_times(self):
+        for op in ("copy", "move"):
+            for side in ("s", "d"):
+                shutil.rmtree(self.path(side), ignore_errors=True)
+            self.two_folders()
+            os.chmod(self.path("s/a"), 0o777)
+            os.utime(self.path("s/a"), (1_500_000_000, 1_500_000_000))
+            os.chmod(self.path("d/a"), 0o700)
+            self.run_job(op, ["s/a"], "d", ["merge", "skip"])
+            st = os.stat(self.path("d/a"))
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o700, op)
+            self.assertNotEqual(st.st_mtime, 1_500_000_000, op)
+
+    def test_merge_on_a_move_leaves_what_you_skip_behind(self):
+        self.two_folders()
+        self.run_job("move", ["s/a"], "d", ["merge", "skip"])
+        self.assertEqual(self.read("s/a/both"), "src")
+        self.assertEqual(self.read("d/a/both"), "dst")
+        self.assertFalse(os.path.exists(self.path("s/a/one")))
+
+    def test_replace_asks_again_and_keep_both_still_works(self):
+        self.two_folders()
+        asked, _ = self.run_job("copy", ["s/a"], "d", ["overwrite", "rename"])
+        self.assertEqual(asked, ["folders a", "a"])
+        self.assertEqual(self.read("d/a/two"), "dst")
+        self.assertEqual(self.read("d/a (1)/one"), "src")
+
+    def test_replace_takes_the_old_folder_away(self):
+        self.two_folders()
+        self.run_job("copy", ["s/a"], "d", ["overwrite", "overwrite"])
+        self.assertFalse(os.path.exists(self.path("d/a/two")))
+        self.assertEqual(self.read("d/a/one"), "src")
+
+    def test_any_other_answer_about_folders_cancels(self):
+        self.two_folders()
+        for answer in ("cancel", "skip", "rename"):
+            asked, end = self.run_job("copy", ["s/a"], "d", [answer])
+            self.assertEqual(asked, ["folders a"])
+            self.assertEqual(end["code"], "ECANCELED")
+        self.assertEqual(self.read("d/a/both"), "dst")
+
+    def test_a_file_clash_does_not_ask_about_folders(self):
+        self.write({"s/x.txt": "new", "s/fresh/f": "f", "d/x.txt": "old"})
+        asked, _ = self.run_job("copy", ["s/x.txt", "s/fresh"], "d", ["overwrite"])
+        self.assertEqual(asked, ["x.txt"])
+
+    def test_skip_for_all_also_skips_a_later_folder_clash(self):
+        self.write({"s/x.txt": "new", "s/z/f": "f", "d/x.txt": "old", "d/z/g": "g"})
+        asked, end = self.run_job("copy", ["s/x.txt", "s/z"], "d", ["skip*"])
+        self.assertEqual(asked, ["x.txt"])
+        self.assertEqual(end["skipped"], 2)
+        self.assertFalse(os.path.exists(self.path("d/z/f")))
+
+    def test_skip_for_all_inside_a_merge_keeps_merging_later_folders(self):
+        self.write({"s/a/m": "new", "s/a/n/new": "new", "d/a/m": "old", "d/a/n/old": "old"})
+        asked, _ = self.run_job("copy", ["s/a"], "d", ["merge", "skip*"])
+        self.assertEqual(asked, ["folders a", "m"])
+        self.assertEqual(self.read("d/a/m"), "old")
+        self.assertEqual(self.read("d/a/n/new"), "new")
+
+    def test_replace_for_all_asks_before_a_file_replaces_a_folder(self):
+        self.write({"s/a": "new", "s/b": "file", "d/a": "old", "d/b/precious": "keep"})
+        asked, _ = self.run_job("copy", ["s/a", "s/b"], "d", ["overwrite*", "skip"])
+        self.assertEqual(asked, ["a", "b"])
+        self.assertEqual(self.read("d/a"), "new")
+        self.assertEqual(self.read("d/b/precious"), "keep")
+
+    def test_cancelling_reports_what_was_already_done(self):
+        for op in ("copy", "move"):
+            self.write({"s/one": "1", "s/x": "new", "d/x": "old"})
+            asked, end = self.run_job(op, ["s/one", "s/x"], "d", ["cancel"])
+            self.assertEqual(asked, ["x"], op)
+            self.assertEqual(end["code"], "ECANCELED", op)
+            self.assertEqual(end["created"], [{"source": self.path("s/one"), "path": self.path("d/one")}], op)
+            self.assertEqual(end["copied"], 1, op)
+            os.remove(self.path("d/one"))
+
+    def test_a_destination_replaced_during_the_prompt_is_asked_about_again(self):
+        self.write({"s/x.txt": "new", "d/x.txt": "old"})
+        req = self.next_id()
+        self.helper.send({"id": req, "op": "copy", "sources": [self.path("s/x.txt")], "dest": self.path("d"), "conflict": "ask"})
+        prompts = 0
+        while True:
+            msg = self.helper.q.get(timeout=10)
+            if msg.get("id") != req or msg["t"] not in ("conflict", "done", "error"):
+                continue
+            if msg["t"] != "conflict":
+                break
+            prompts += 1
+            if prompts == 1:
+                self.write({"d/x.tmp": "theirs"})
+                os.replace(self.path("d/x.tmp"), self.path("d/x.txt"))
+            self.helper.send({"id": req, "op": "resolve", "action": "overwrite" if prompts == 1 else "skip", "applyAll": False, "seq": msg["seq"]})
+        self.assertEqual(prompts, 2)
+        self.assertEqual(self.read("d/x.txt"), "theirs", "what was not shown is never replaced")
+
+    def test_replace_for_all_on_a_file_never_replaces_a_folder_without_asking(self):
+        self.write({"s/a.txt": "src", "s/DirA/new": "src", "s/DirB/new": "src",
+                    "d/a.txt": "dst", "d/DirA/old": "dst", "d/DirB/old": "dst"})
+        asked, end = self.run_job("copy", ["s/a.txt", "s/DirA", "s/DirB"], "d", ["overwrite*", "overwrite", "skip", "skip"])
+        self.assertEqual(asked, ["a.txt", "folders DirA", "DirA", "DirB"])
+        self.assertEqual(self.read("d/a.txt"), "src")
+        self.assertEqual((self.read("d/DirA/old"), self.read("d/DirB/old")), ("dst", "dst"))
+        self.assertEqual(end["skipped"], 2)
+
+    def test_replace_for_all_on_a_folder_replaces_later_folders(self):
+        self.write({"s/DirA/new": "src", "s/DirB/new": "src", "d/DirA/old": "dst", "d/DirB/old": "dst"})
+        asked, _ = self.run_job("copy", ["s/DirA", "s/DirB"], "d", ["overwrite", "overwrite*"])
+        self.assertEqual(asked, ["folders DirA", "DirA"])
+        self.assertEqual(sorted(os.listdir(self.path("d/DirA"))), ["new"])
+        self.assertEqual(sorted(os.listdir(self.path("d/DirB"))), ["new"])
+
+    def test_an_unattended_overwrite_move_merges_folders(self):
+        self.two_folders()
+        msgs = self.helper.call({"id": self.next_id(), "op": "move", "sources": [self.path("s/a")],
+                                 "dest": self.path("d"), "conflict": "overwrite"})
+        self.assertEqual(self.terminal(msgs)["errors"], [])
+        self.assertEqual((self.read("d/a/two"), self.read("d/a/both"), self.read("d/a/sub/keep")), ("dst", "src", "dst"))
+
+    def test_replace_for_all_still_asks_about_a_later_folder(self):
+        self.write({"s/a": "new", "s/z/f": "f", "d/a": "old", "d/z/g": "g"})
+        asked, _ = self.run_job("copy", ["s/a", "s/z"], "d", ["overwrite*", "merge"])
+        self.assertEqual(asked, ["a", "folders z"])
+        self.assertEqual(self.read("d/z/g"), "g")
+
+    def test_a_folder_is_not_replaced_by_something_inside_it(self):
+        for op in ("copy", "move"):
+            self.write({"p/p/data": "only copy", "p/other": "other"})
+            asked, end = self.run_job(op, ["p/p"], "", ["overwrite", "overwrite"])
+            self.assertEqual(asked, ["folders p", "p"], op)
+            self.assertEqual(self.read("p/p/data"), "only copy", op)
+            self.assertEqual(self.read("p/other"), "other", op)
+            self.assertEqual(len(end["errors"]), 1, op)
+
+    def test_a_file_does_not_replace_the_folder_it_is_in(self):
+        self.write({"p/p": "inner", "p/other": "other"})
+        asked, end = self.run_job("move", ["p/p"], "", ["overwrite"])
+        self.assertEqual(asked, ["p"])
+        self.assertEqual(self.read("p/p"), "inner")
+        self.assertEqual(len(end["errors"]), 1)
+
+    def test_merging_a_folder_out_of_itself_lifts_its_contents(self):
+        self.write({"p/p/data": "inner", "p/other": "other"})
+        self.run_job("move", ["p/p"], "", ["merge"])
+        self.assertEqual(self.read("p/data"), "inner")
+        self.assertEqual(self.read("p/other"), "other")
+        self.assertFalse(os.path.exists(self.path("p/p")))
+
+    def test_a_folder_cannot_go_inside_itself(self):
+        for op in ("copy", "move"):
+            for dest in ("a", "a/a", "a/b"):
+                self.write({"a/f": "x", "a/a/g": "y", "a/b/h": "z"})
+                asked, end = self.run_job(op, ["a"], dest, [])
+                self.assertEqual(asked, [], (op, dest))
+                self.assertEqual(end["t"], "done", (op, dest))
+                self.assertEqual(end["copied"], 0, (op, dest))
+                self.assertEqual(len(end["errors"]), 1, (op, dest))
+                self.assertFalse(os.path.exists(self.path("a/a/a")), (op, dest))
+                self.assertFalse(os.path.exists(self.path("a/b/a")), (op, dest))
+
+    def test_the_old_merge_of_an_unattended_overwrite_is_unchanged(self):
+        self.two_folders()
+        msgs = self.helper.call({"id": self.next_id(), "op": "copy", "sources": [self.path("s/a")],
+                                 "dest": self.path("d"), "conflict": "overwrite"})
+        self.assertEqual(self.terminal(msgs)["t"], "done")
+        self.assertEqual(self.read("d/a/two"), "dst")
+        self.assertEqual(self.read("d/a/both"), "src")
 
 class BookmarkTests(HelperTestCase):
     def setUp(self):
@@ -1704,7 +2247,8 @@ class TrashTests(HelperTestCase):
         self.assertIn("[Trash Info]", content)
         self.assertIn("Path=%s" % target, content)
         self.assertRegex(content, r"DeletionDate=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
-        restore_msgs = self.helper.call({"id": self.next_id(), "op": "restore", "items": ["throwaway.txt.trashinfo"]})
+        item = dict(done["results"][0]["trash"], name="throwaway.txt.trashinfo")
+        restore_msgs = self.helper.call({"id": self.next_id(), "op": "restore", "items": [item]})
         rdone = self.terminal(restore_msgs)
         self.assertEqual(rdone["t"], "done")
         self.assertTrue(rdone["results"][0]["ok"])
@@ -1777,6 +2321,71 @@ class TrashTests(HelperTestCase):
         self.assertNotIn("t1.txt", after_names)
         self.assertNotIn("t2.txt", after_names)
 
+    def test_restore_comes_from_the_trash_the_item_went_to(self):
+        os.makedirs(self.path("old"))
+        with open(self.path("old", "report.pdf"), "w") as f:
+            f.write("old report")
+        first = self.terminal(self.helper.call({"id": self.next_id(), "op": "trash", "paths": [self.path("old", "report.pdf")]}))
+        self.assertEqual(first["results"][0]["trash"]["files"], os.path.join(self.data_home, "Trash", "files"))
+        volume = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, volume, True)
+        trash = os.path.join(volume, ".Trash-%d" % os.getuid())
+        os.makedirs(os.path.join(trash, "files"))
+        os.makedirs(os.path.join(trash, "info"))
+        os.makedirs(os.path.join(volume, "work"))
+        with open(os.path.join(trash, "files", "report.pdf"), "w") as f:
+            f.write("new report")
+        with open(os.path.join(trash, "info", "report.pdf.trashinfo"), "w") as f:
+            f.write("[Trash Info]\nPath=%s\nDeletionDate=2026-10-01T00:00:00\n" % os.path.join(volume, "work", "report.pdf"))
+        mounts = os.path.join(volume, "mounts")
+        with open(mounts, "w") as f:
+            f.write("tmpfs %s tmpfs rw 0 0\n" % volume)
+        self.helper.close()
+        self.helper = Helper(env={"XDG_DATA_HOME": self.data_home}, overrides={"mounts_file": mounts})
+        msgs = self.helper.call({"id": self.next_id(), "op": "trashinfo"})
+        roots = [m for m in msgs if m["t"] == "trash"][0]["roots"]
+        drive = [r for r in roots if r["files"] == os.path.join(trash, "files")][0]
+        self.assertEqual(drive["ino"], str(os.stat(os.path.join(trash, "files")).st_ino))
+        done = self.terminal(self.helper.call({"id": self.next_id(), "op": "restore", "items": [dict(drive, name="report.pdf")]}))
+        self.assertTrue(done["results"][0]["ok"], done)
+        with open(os.path.join(volume, "work", "report.pdf")) as f:
+            self.assertEqual(f.read(), "new report")
+        self.assertFalse(os.path.exists(self.path("old", "report.pdf")), "the other trash is left alone")
+
+    def test_restore_without_the_trash_folder_is_refused(self):
+        with open(self.path("note.txt"), "w") as f:
+            f.write("x")
+        self.helper.call({"id": self.next_id(), "op": "trash", "paths": [self.path("note.txt")]})
+        done = self.terminal(self.helper.call({"id": self.next_id(), "op": "restore", "items": ["note.txt"]}))
+        self.assertFalse(done["results"][0]["ok"])
+        self.assertFalse(os.path.exists(self.path("note.txt")))
+
+    def test_emptytrash_reports_what_it_could_not_remove_and_keeps_its_trashinfo(self):
+        if is_root():
+            self.skipTest("root can remove anything")
+        os.makedirs(self.path("Tax 2025", "locked"))
+        with open(self.path("Tax 2025", "locked", "ssn.txt"), "w") as f:
+            f.write("123")
+        os.makedirs(self.path("Photos"))
+        with open(self.path("Photos", "a.jpg"), "w") as f:
+            f.write("jpg")
+        self.helper.call({"id": self.next_id(), "op": "trash", "paths": [self.path("Tax 2025"), self.path("Photos")]})
+        files_dir = os.path.join(self.data_home, "Trash", "files")
+        locked = os.path.join(files_dir, "Tax 2025", "locked")
+        os.chmod(locked, 0o500)
+        try:
+            done = self.terminal(self.helper.call({"id": self.next_id(), "op": "emptytrash"}))
+        finally:
+            os.chmod(locked, 0o700)
+        self.assertEqual(done["t"], "done")
+        self.assertEqual(done["left"], 1)
+        self.assertEqual([item["path"] for item in done["failed"]], [os.path.join(files_dir, "Tax 2025")])
+        self.assertIn("ssn.txt", done["failed"][0]["message"])
+        self.assertEqual(os.listdir(os.path.join(self.data_home, "Trash", "info")), ["Tax 2025.trashinfo"])
+        self.assertEqual(os.listdir(files_dir), ["Tax 2025"])
+        msgs = self.helper.call({"id": self.next_id(), "op": "trashinfo"})
+        self.assertEqual([m for m in msgs if m["t"] == "trash"][0]["count"], 1, "the trash count stays right")
+
     def test_emptytrash_only_touches_listed_mounts(self):
         volume = tempfile.mkdtemp()
         try:
@@ -1830,8 +2439,10 @@ class TrashTests(HelperTestCase):
             self.assertNotIn("private.txt", [item["name"] for item in info["items"]])
             self.assertEqual(self.terminal(self.helper.call({"id": self.next_id(), "op": "emptytrash"}))["t"], "done")
             self.assertTrue(os.path.exists(private), "emptying the trash never follows a symlinked drive trash")
-            msgs = self.helper.call({"id": self.next_id(), "op": "restore", "items": ["private.txt"]})
-            self.assertFalse(self.terminal(msgs)["results"][0]["ok"])
+            st = os.stat(os.path.join(outside, "files"))
+            item = {"name": "private.txt", "files": os.path.join(outside, "files"), "dev": str(st.st_dev), "ino": str(st.st_ino)}
+            msgs = self.helper.call({"id": self.next_id(), "op": "restore", "items": [item]})
+            self.assertEqual(self.terminal(msgs)["results"][0]["message"], "that trash folder is not available")
             self.assertTrue(os.path.exists(private))
         finally:
             shutil.rmtree(volume, ignore_errors=True)
@@ -1939,6 +2550,31 @@ class BarIconTests(unittest.TestCase):
             self.assertNotIn("showHidden", trash_entry)
             self.assertFalse(trash_entry["trashConfirm"])
 
+    def test_settings_saved_at_the_same_time_all_survive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self.helper_with_config(tmp, self.base_config())
+            h.emit = lambda *a, **k: None
+            h.send_done = lambda *a, **k: None
+            h.send_error = lambda *a, **k: None
+            real_read = h.read_shell_config
+
+            def slow_read():
+                config = real_read()
+                time.sleep(0.05)
+                return config
+
+            h.read_shell_config = slow_read
+            keys = ["key%d" % i for i in range(8)]
+            threads = [threading.Thread(target=h.op_barsettings, args=({"id": i, "settings": {k: i}},))
+                       for i, k in enumerate(keys)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            files_entry = [e for _, _, _, e in h.omafile_entries(real_read()) if not h.is_trash_entry(e)][0]
+            self.assertEqual({k: files_entry.get(k) for k in keys}, {k: i for i, k in enumerate(keys)},
+                             "two settings saved together, such as an editor and its choice, are both kept")
+
     def test_write_is_atomic_and_reloadable(self):
         with tempfile.TemporaryDirectory() as tmp:
             h = self.helper_with_config(tmp, self.base_config())
@@ -2028,6 +2664,52 @@ class CancelTests(HelperTestCase):
         cancel_msgs = self.helper.collect_until(cancel_id)
         self.assertEqual(self.terminal(cancel_msgs)["t"], "done")
 
+class ShutdownTests(HelperTestCase):
+    def paused_copy(self):
+        os.makedirs(self.path("s"))
+        os.makedirs(self.path("d"))
+        for side in ("s", "d"):
+            with open(self.path(side, "x.txt"), "w") as f:
+                f.write(side)
+        req = self.next_id()
+        self.helper.send({"id": req, "op": "copy", "sources": [self.path("s", "x.txt")], "dest": self.path("d"), "conflict": "ask"})
+        msgs = []
+        while not any(m.get("t") == "conflict" for m in msgs):
+            msg = self.helper.q.get(timeout=10)
+            if msg.get("id") == req:
+                msgs.append(msg)
+        return req
+
+    def ending(self, req):
+        started = time.monotonic()
+        self.helper.proc.wait(timeout=10)
+        took = time.monotonic() - started
+        self.helper.reader.join(timeout=5)
+        msgs = []
+        while not self.helper.q.empty():
+            msg = self.helper.q.get()
+            if msg.get("id") == req:
+                msgs.append(msg)
+        return took, msgs
+
+    def test_closing_stdin_cancels_running_jobs_and_exits(self):
+        req = self.paused_copy()
+        self.helper.proc.stdin.close()
+        took, msgs = self.ending(req)
+        self.assertLess(took, 5, "a job waiting on an answer is cancelled, not waited out")
+        self.assertEqual(self.helper.proc.returncode, 0)
+        self.assertEqual([m.get("code") for m in msgs], ["ECANCELED"])
+        self.assertEqual(sorted(os.listdir(self.path("d"))), ["x.txt"])
+
+    def test_sigterm_cancels_running_jobs_and_exits(self):
+        req = self.paused_copy()
+        self.helper.proc.send_signal(signal.SIGTERM)
+        took, msgs = self.ending(req)
+        self.assertLess(took, 5)
+        self.assertEqual(self.helper.proc.returncode, 0, "the helper stops on its own terms")
+        self.assertEqual([m.get("code") for m in msgs], ["ECANCELED"])
+
+
 class PingTests(HelperTestCase):
     def test_ping(self):
         msgs = self.helper.call({"id": self.next_id(), "op": "ping"})
@@ -2078,6 +2760,466 @@ class DirsDrivesTests(HelperTestCase):
             err = self.terminal(msgs)
             self.assertEqual(err["t"], "error")
             self.assertEqual(err["code"], "EINVAL")
+
+
+class PreviewSizeTests(unittest.TestCase):
+    def png(self, width, height):
+        header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+        return [(b"IHDR", header), (b"IDAT", zlib.compress(b"\0")), (b"IEND", b"")]
+
+    def png_file(self, path, width, height, extra=b"", idat_parts=3):
+        helper = load_helper_module()
+        header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+        pixels = zlib.compress(os.urandom(4096))
+        step = len(pixels) // idat_parts + 1
+        body = helper.png_chunk(b"IHDR", header) + extra
+        for i in range(0, len(pixels), step):
+            body += helper.png_chunk(b"IDAT", pixels[i:i + step])
+        with open(path, "wb") as f:
+            f.write(helper.PNG_MAGIC + body + helper.png_chunk(b"IEND", b""))
+        return pixels
+
+    def test_big_previews_live_in_omafiles_own_cache_and_stop_at_7680(self):
+        helper = load_helper_module()
+        for bucket, side in (("preview-2048", 2048), ("preview-4096", 4096), ("preview-7680", 7680)):
+            folder, got, limit = helper.thumb_place("/home/u/.cache/thumbnails", bucket)
+            self.assertEqual(folder, os.path.join(helper.preview_root(), str(side)))
+            self.assertNotIn("/thumbnails", folder)
+            self.assertEqual(got, side)
+            self.assertGreaterEqual(limit, side * side * 8)
+            self.assertTrue(helper.safe_thumb(self.png(side, side // 2), side))
+            self.assertFalse(helper.safe_thumb(self.png(side + 1, 10), side))
+        self.assertEqual(helper.thumb_place("/c/thumbnails", "xx-large"), ("/c/thumbnails/xx-large", 1024, helper.THUMB_MAX_READ))
+        self.assertFalse(helper.safe_thumb(self.png(2048, 1536)), "the shared cache still stops at 1024")
+
+    def test_the_preview_cache_keeps_the_newest_within_its_size_and_count(self):
+        helper = load_helper_module()
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(os.path.join(root, "4096"))
+            os.mkdir(os.path.join(root, "7680"))
+            os.mkdir(os.path.join(root, "elsewhere"))
+            for i in range(6):
+                path = os.path.join(root, "4096" if i % 2 else "7680", "%d.png" % i)
+                with open(path, "wb") as f:
+                    f.write(b"x" * 100)
+                os.utime(path, (1000 + i, 1000 + i))
+            with open(os.path.join(root, "legacy.png"), "wb") as f:
+                f.write(b"x")
+            with open(os.path.join(root, "elsewhere", "keep.png"), "wb") as f:
+                f.write(b"x")
+            helper.prune_previews(root, keep=10, budget=350)
+            left = sorted(n for d in ("4096", "7680") for n in os.listdir(os.path.join(root, d)))
+            self.assertEqual(left, ["3.png", "4.png", "5.png"], "the newest that fit in the byte budget stay")
+            self.assertFalse(os.path.exists(os.path.join(root, "legacy.png")), "previews from 1.4.6 are removed")
+            self.assertTrue(os.path.exists(os.path.join(root, "elsewhere", "keep.png")), "nothing else is touched")
+            helper.prune_previews(root, keep=1, budget=1 << 30)
+            left = sorted(n for d in ("4096", "7680") for n in os.listdir(os.path.join(root, d)))
+            self.assertEqual(left, ["5.png"])
+
+    def test_a_png_is_scanned_without_reading_its_pixels_and_copied_with_only_pixel_chunks(self):
+        helper = load_helper_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "in.png")
+            extra = helper.png_chunk(b"eXIf", b"gps" * 10) + helper.png_chunk(b"tEXt", b"Comment\0hi")
+            pixels = self.png_file(src, 64, 32, extra=extra)
+            with open(src, "rb") as f:
+                chunks = helper.png_scan(f, 1 << 20)
+                kinds = [c[0] for c in chunks]
+                self.assertEqual(kinds[:3], [b"IHDR", b"eXIf", b"tEXt"])
+                self.assertTrue(all(c[1] == b"" for c in chunks if c[0] == b"IDAT"), "pixel data is never read into memory")
+                self.assertEqual(helper.png_size(chunks), (64, 32))
+                self.assertFalse(helper.safe_thumb(chunks, 1024), "a scanned file with metadata is not trusted as is")
+                out = os.path.join(tmp, "sub", "out.png")
+                helper.write_png_from(out, f, chunks, {"Thumb::URI": "file:///a", "Thumb::MTime": "5"})
+            with open(out, "rb") as f:
+                data = f.read()
+            copied = helper.png_chunks(data)
+            self.assertEqual([c[0] for c in copied], [b"IHDR", b"tEXt", b"tEXt", b"IDAT", b"IDAT", b"IDAT", b"IEND"])
+            self.assertEqual(b"".join(body for kind, body in copied if kind == b"IDAT"), pixels)
+            self.assertEqual(helper.png_text(copied), {"Thumb::URI": "file:///a", "Thumb::MTime": "5"})
+            pos = 8
+            while pos < len(data):
+                length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+                crc = struct.unpack(">I", data[pos + 8 + length:pos + 12 + length])[0]
+                self.assertEqual(crc, zlib.crc32(kind + data[pos + 8:pos + 8 + length]) & 0xffffffff)
+                pos += 12 + length
+            self.assertEqual(stat.S_IMODE(os.stat(out).st_mode), 0o600)
+            with open(out, "rb") as f:
+                self.assertTrue(helper.safe_thumb(helper.png_scan(f, 1 << 20), 1024))
+
+    def test_a_scan_refuses_truncated_oversized_or_text_heavy_files(self):
+        helper = load_helper_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "a.png")
+            self.png_file(path, 8, 8)
+            with open(path, "rb") as f:
+                data = f.read()
+            with open(path, "wb") as f:
+                f.write(data[:-20])
+            with open(path, "rb") as f:
+                self.assertIsNone(helper.png_scan(f, 1 << 20), "a cut off file")
+            self.png_file(path, 8, 8)
+            with open(path, "rb") as f:
+                self.assertIsNone(helper.png_scan(f, 100), "a file over the limit")
+            self.png_file(path, 8, 8, extra=helper.png_chunk(b"tEXt", b"k\0" + b"v" * (helper.THUMB_TEXT_LIMIT + 1)))
+            with open(path, "rb") as f:
+                self.assertIsNone(helper.png_scan(f, 1 << 20), "a text chunk over the limit")
+            with open(path, "wb") as f:
+                f.write(b"GIF89a" + b"\0" * 64)
+            with open(path, "rb") as f:
+                self.assertIsNone(helper.png_scan(f, 1 << 20), "not a PNG")
+
+
+class OmarchyDefaultsTests(HelperTestCase):
+    def test_a_default_is_one_plain_program_name_or_nothing(self):
+        helper = load_helper_module()
+        path = self.path("editor")
+        for content, expected in [("zeditor\n", "zeditor"), ("  nvim  \nextra\n", "nvim"), ("cursor-agent", "cursor-agent"),
+                                  ("rm -rf ~; nvim\n", ""), ("$(id)\n", ""), ("-e\n", ""), ("", ""), ("a" * 80, "")]:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            self.assertEqual(helper.read_omarchy_default(path), expected, content)
+        self.assertEqual(helper.read_omarchy_default(self.path("missing")), "")
+        os.mkfifo(self.path("pipe"))
+        self.assertEqual(helper.read_omarchy_default(self.path("pipe")), "", "a pipe is never read")
+
+    def test_programs_are_found_on_path_by_name_or_by_absolute_path(self):
+        helper = load_helper_module()
+        bin_dir = self.path("bin")
+        os.mkdir(bin_dir)
+        tool = os.path.join(bin_dir, "myeditor")
+        with open(tool, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(tool, 0o755)
+        plain = os.path.join(bin_dir, "notrunnable")
+        with open(plain, "w", encoding="utf-8") as f:
+            f.write("x")
+        self.assertTrue(helper.program_found("myeditor", bin_dir))
+        self.assertFalse(helper.program_found("notrunnable", bin_dir))
+        self.assertFalse(helper.program_found("-e", bin_dir))
+        self.assertTrue(helper.program_found(tool, "/nowhere"))
+        self.assertFalse(helper.program_found("bin/myeditor", bin_dir), "a relative path is never guessed at")
+        self.assertFalse(helper.program_found("", bin_dir))
+        self.assertFalse(helper.program_found(None, bin_dir))
+
+    def test_defaults_reports_omarchy_choices_and_found_programs(self):
+        msgs = self.helper.call({"id": self.next_id(), "op": "defaults", "names": ["sh", "zz-no-such-editor", "/bin/sh"]})
+        reply = [m for m in msgs if m["t"] == "defaults"][0]
+        self.assertEqual(self.terminal(msgs)["t"], "done")
+        self.assertTrue(reply["editor"])
+        self.assertEqual(reply["found"], {"sh": True, "zz-no-such-editor": False, "/bin/sh": True})
+        self.assertIsInstance(reply["agentFound"], bool)
+        err = self.terminal(self.helper.call({"id": self.next_id(), "op": "defaults", "names": ["x"] * 65}))
+        self.assertEqual(err["code"], "EINVAL")
+        err = self.terminal(self.helper.call({"id": self.next_id(), "op": "defaults", "names": "sh"}))
+        self.assertEqual(err["code"], "EINVAL")
+
+
+class TextFileTests(HelperTestCase):
+    def read(self, path):
+        msgs = self.helper.call({"id": self.next_id(), "op": "readtext", "path": path})
+        texts = [m for m in msgs if m["t"] == "text"]
+        return (texts[0] if texts else None), self.terminal(msgs)
+
+    def write(self, path, text, expect, **extra):
+        req = {"id": self.next_id(), "op": "writetext", "path": path, "text": text, "expect": expect}
+        req.update(extra)
+        return self.terminal(self.helper.call(req))
+
+    def test_text_is_read_with_its_line_endings_and_byte_order_mark_noted(self):
+        path = self.path("win.txt")
+        with open(path, "wb") as f:
+            f.write(b"\xef\xbb\xbfone\r\ntwo\r\n")
+        reply, done = self.read(path)
+        self.assertEqual(done["t"], "done")
+        self.assertEqual(reply["text"], "one\ntwo\n")
+        self.assertTrue(reply["crlf"])
+        self.assertTrue(reply["bom"])
+        result = self.write(path, reply["text"] + "three\n", reply, crlf=True, bom=True)
+        self.assertEqual(result["t"], "done")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"\xef\xbb\xbfone\r\ntwo\r\nthree\r\n")
+
+    def test_binary_large_and_odd_files_are_refused(self):
+        with open(self.path("bin"), "wb") as f:
+            f.write(b"abc\0def")
+        self.assertEqual(self.read(self.path("bin"))[1]["code"], "EBINARY")
+        with open(self.path("latin1"), "wb") as f:
+            f.write(b"caf\xe9")
+        self.assertEqual(self.read(self.path("latin1"))[1]["code"], "EBINARY")
+        with open(self.path("big"), "wb") as f:
+            f.write(b"a" * ((1 << 20) + 1))
+        self.assertEqual(self.read(self.path("big"))[1]["code"], "EFBIG")
+        os.mkfifo(self.path("pipe"))
+        self.assertEqual(self.read(self.path("pipe"))[1]["code"], "EINVAL", "a pipe is never opened for reading")
+        self.assertEqual(self.read("relative.txt")[1]["code"], "EINVAL")
+
+    def test_a_link_is_edited_at_its_target_and_stays_a_link(self):
+        os.mkdir(self.path("real"))
+        target = self.path("real", "conf.txt")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("old\n")
+        os.symlink(target, self.path("link.txt"))
+        reply, _ = self.read(self.path("link.txt"))
+        self.assertEqual(reply["path"], target)
+        self.assertEqual(self.write(reply["path"], "new\n", reply)["t"], "done")
+        self.assertTrue(os.path.islink(self.path("link.txt")))
+        with open(self.path("link.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "new\n")
+
+    def test_saving_keeps_the_permissions_and_never_follows_a_swapped_in_link(self):
+        path = self.path("script.sh")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("echo hi\n")
+        os.chmod(path, 0o750)
+        reply, _ = self.read(path)
+        self.assertEqual(self.write(path, "echo bye\n", reply)["t"], "done")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o750)
+        self.assertEqual(sorted(os.listdir(self.root)), ["script.sh"], "no temporary file is left behind")
+        reply, _ = self.read(path)
+        os.unlink(path)
+        secret = self.path("secret")
+        with open(secret, "w", encoding="utf-8") as f:
+            f.write("keep")
+        os.symlink(secret, path)
+        result = self.write(path, "pwned", reply, force=True)
+        self.assertEqual(result["code"], "EINVAL")
+        with open(secret, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "keep", "a link put in place of the file is never written through")
+
+    def test_a_file_changed_or_deleted_since_it_was_read_is_not_overwritten_unless_asked(self):
+        path = self.path("notes.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("mine\n")
+        reply, _ = self.read(path)
+        time.sleep(0.02)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("theirs\n")
+        result = self.write(path, "mine edited\n", reply)
+        self.assertEqual((result["code"], result["message"]), ("ECONFLICT", "changed"))
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "theirs\n")
+        self.assertEqual(self.write(path, "mine edited\n", reply, force=True)["t"], "done")
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "mine edited\n")
+        reply, _ = self.read(path)
+        os.unlink(path)
+        self.assertEqual(self.write(path, "back\n", reply)["message"], "deleted")
+        self.assertEqual(self.write(path, "back\n", reply, force=True)["t"], "done")
+        self.assertTrue(os.path.exists(path))
+
+    def test_a_hard_linked_file_is_written_in_place_so_every_name_sees_the_change(self):
+        path = self.path("a.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("shared\n")
+        os.link(path, self.path("b.txt"))
+        reply, _ = self.read(path)
+        self.assertEqual(self.write(path, "changed\n", reply)["t"], "done")
+        self.assertEqual(os.stat(path).st_ino, os.stat(self.path("b.txt")).st_ino)
+        with open(self.path("b.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "changed\n")
+
+    def test_text_that_is_not_valid_unicode_is_refused(self):
+        path = self.path("x.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("x")
+        reply, _ = self.read(path)
+        result = self.write(path, "bad \ud800 surrogate", reply)
+        self.assertEqual(result["code"], "EINVAL")
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "x")
+
+
+FULL_DISK_SAVE = r'''
+import importlib.machinery, importlib.util, json, os, subprocess, sys
+folder = sys.argv[2]
+subprocess.run(["mount", "-t", "tmpfs", "-o", "size=256k", "tmpfs", folder], check=True)
+spec = importlib.util.spec_from_loader("omafile_helper_full", importlib.machinery.SourceFileLoader("omafile_helper_full", sys.argv[1]))
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
+out = []
+helper.emit = out.append
+note = os.path.join(folder, "linked.conf")
+with open(note, "w") as f:
+    f.write("ORIGINAL " * 1500)
+os.link(note, os.path.join(folder, "other-name.conf"))
+try:
+    with open(os.path.join(folder, "filler"), "wb") as f:
+        while True:
+            f.write(b"x" * 4096)
+            f.flush()
+except OSError:
+    pass
+st = os.stat(note)
+expect = {"ino": str(st.st_ino), "dev": str(st.st_dev), "mtimeNs": str(st.st_mtime_ns), "size": st.st_size}
+helper.op_writetext({"id": 1, "path": note, "text": "EDITED " * 6000, "expect": expect})
+with open(note) as f:
+    kept = f.read()
+print(json.dumps({"reply": out[-1], "intact": kept == "ORIGINAL " * 1500}))
+'''
+
+
+class FullDiskSaveTests(unittest.TestCase):
+    def test_an_in_place_save_on_a_full_disk_keeps_the_original(self):
+        if shutil.which("unshare") is None or shutil.which("mount") is None:
+            self.skipTest("needs unshare and mount to make a small drive")
+        if subprocess.run(["unshare", "-Urm", "true"], capture_output=True).returncode != 0:
+            self.skipTest("user namespaces are not available here")
+        with tempfile.TemporaryDirectory() as folder:
+            proc = subprocess.run(["unshare", "-Urm", sys.executable, "-I", "-c", FULL_DISK_SAVE, HELPER_PATH, folder],
+                                  capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["reply"]["t"], "error")
+        self.assertEqual(got["reply"]["code"], "ENOSPC")
+        self.assertTrue(got["intact"], "a full disk never leaves half a file")
+
+
+class EditorSafetyTests(HelperTestCase):
+    def test_a_file_with_stray_carriage_returns_is_not_opened(self):
+        path = self.path("odd.txt")
+        with open(path, "wb") as f:
+            f.write(b"PermitRootLogin yes\r\r\nnext\r\n")
+        result = self.terminal(self.helper.call({"id": self.next_id(), "op": "readtext", "path": path}))
+        self.assertEqual(result["code"], "EBINARY")
+        with open(path, "wb") as f:
+            f.write(b"old mac\rline")
+        result = self.terminal(self.helper.call({"id": self.next_id(), "op": "readtext", "path": path}))
+        self.assertEqual(result["code"], "EBINARY")
+
+    def test_a_file_with_a_line_too_long_to_edit_smoothly_is_not_opened(self):
+        path = self.path("min.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{" + "a" * 20001 + "}")
+        result = self.terminal(self.helper.call({"id": self.next_id(), "op": "readtext", "path": path}))
+        self.assertEqual(result["code"], "ELONGLINE")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(("b" * 20000 + "\n") * 3)
+        result = self.terminal(self.helper.call({"id": self.next_id(), "op": "readtext", "path": path}))
+        self.assertEqual(result["t"], "done")
+
+    def test_links_are_followed_hop_by_hop_and_only_when_trusted(self):
+        helper = load_helper_module()
+        os.mkdir(self.path("d"))
+        target = self.path("d", "real.txt")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("x")
+        os.symlink("d/real.txt", self.path("hop2"))
+        os.symlink(self.path("hop2"), self.path("hop1"))
+        self.assertEqual(helper.resolve_trusted_leaf(helper.to_bytes(self.path("hop1"))),
+                         helper.to_bytes(os.path.realpath(target)))
+        helper.link_trusted = lambda *args: False
+        with self.assertRaises(OSError):
+            helper.resolve_trusted_leaf(helper.to_bytes(self.path("hop1")))
+        self.assertEqual(helper.resolve_trusted_leaf(helper.to_bytes(target)), helper.to_bytes(os.path.realpath(target)),
+                         "a plain file needs no trust")
+
+    def test_saving_drops_setuid_and_setgid(self):
+        path = self.path("tool")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(path, 0o6755)
+        msgs = self.helper.call({"id": self.next_id(), "op": "readtext", "path": path})
+        reply = [m for m in msgs if m["t"] == "text"][0]
+        done = self.terminal(self.helper.call({"id": self.next_id(), "op": "writetext", "path": path,
+                                               "text": "#!/bin/sh\necho\n", "expect": reply}))
+        self.assertEqual(done["t"], "done")
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o755)
+        self.assertEqual(os.stat(path).st_gid, os.getgid())
+
+
+class DuplicateTests(HelperTestCase):
+    def find(self, root, path=None, hidden=False):
+        req = {"id": self.next_id(), "op": "duplicates", "root": root, "hidden": hidden}
+        if path is not None:
+            req["path"] = path
+        return self.terminal(self.helper.call(req))
+
+    def put(self, name, data):
+        full = self.path(*name.split("/"))
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(data)
+        return full
+
+    def names(self, group):
+        return [os.path.relpath(i["path"], self.root) for i in group["items"]]
+
+    def test_copies_of_a_file_are_found_and_lookalikes_are_not(self):
+        blob = os.urandom(300000)
+        target = self.put("photo.jpg", blob)
+        self.put("backup/photo (1).jpg", blob)
+        self.put("backup/deep/again.jpg", blob)
+        changed = bytearray(blob)
+        changed[150000] ^= 1
+        self.put("backup/edited.jpg", bytes(changed))
+        self.put(".cache/hidden.jpg", blob)
+        os.link(target, self.path("hardlink.jpg"))
+        os.symlink(target, self.path("link.jpg"))
+        result = self.find(self.root, target)
+        self.assertEqual(result["t"], "done")
+        self.assertEqual(len(result["groups"]), 1)
+        self.assertEqual(self.names(result["groups"][0]), ["photo.jpg", "backup/deep/again.jpg", "backup/photo (1).jpg"],
+                         "the picked file comes first; a file that differs only in the middle, a hard link and a link are left out")
+        with_hidden = self.find(self.root, target, hidden=True)
+        self.assertIn(".cache/hidden.jpg", self.names(with_hidden["groups"][0]))
+
+    def test_the_picked_file_counts_even_inside_a_skipped_hidden_folder(self):
+        blob = os.urandom(5000)
+        target = self.put(".config/a.txt", blob)
+        self.put("copy.txt", blob)
+        result = self.find(self.root, target)
+        self.assertEqual(self.names(result["groups"][0]), [".config/a.txt", "copy.txt"])
+
+    def test_a_folder_search_groups_every_duplicate_biggest_waste_first(self):
+        small = os.urandom(10)
+        big = os.urandom(200000)
+        self.put("s1", small)
+        self.put("sub/s2", small)
+        self.put("sub/s3", small)
+        self.put("b1", big)
+        self.put("sub/b2", big)
+        self.put("alone", os.urandom(10))
+        self.put("empty1", b"")
+        self.put("empty2", b"")
+        trash = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share"), "Trash")
+        result = self.find(self.root)
+        sizes = [g["size"] for g in result["groups"]]
+        self.assertEqual(sizes, [200000, 10])
+        self.assertEqual(sorted(self.names(result["groups"][1])), ["s1", "sub/s2", "sub/s3"])
+        self.assertEqual(result["scanned"], 6, "empty files are not counted as duplicates of each other")
+
+    def test_trash_folders_are_never_searched_and_items_carry_their_identity(self):
+        blob = os.urandom(4000)
+        target = self.put("a.bin", blob)
+        self.put(".Trash-1000/files/a.bin", blob)
+        self.put(".Trash/a.bin", blob)
+        self.put("b.bin", blob)
+        result = self.find(self.root, target, hidden=True)
+        self.assertEqual(self.names(result["groups"][0]), ["a.bin", "b.bin"])
+        item = result["groups"][0]["items"][0]
+        self.assertEqual((item["ino"], item["dev"]), (os.stat(target).st_ino, os.stat(target).st_dev))
+
+    def test_a_very_deep_tree_stops_and_says_so(self):
+        blob = os.urandom(4000)
+        target = self.put("a.bin", blob)
+        deep = self.root
+        for i in range(70):
+            deep = os.path.join(deep, "d")
+        os.makedirs(deep)
+        with open(os.path.join(deep, "copy.bin"), "wb") as f:
+            f.write(blob)
+        result = self.find(self.root, target)
+        self.assertEqual(result["groups"], [])
+        self.assertTrue(result["truncated"])
+
+    def test_bad_requests_and_empty_files_are_refused(self):
+        empty = self.put("empty", b"")
+        self.assertEqual(self.find(self.root, empty)["code"], "EINVAL")
+        self.assertEqual(self.find("relative")["code"], "EINVAL")
+        self.assertEqual(self.find(self.root, self.root)["code"], "EINVAL")
+        self.assertEqual(self.find(empty)["code"], "ENOTDIR")
+
 
 class MountableDeviceTests(unittest.TestCase):
     def load_helper(self):
@@ -2154,6 +3296,71 @@ class MountableDeviceTests(unittest.TestCase):
         self.assertEqual(helper.udisks_message("plain failure", "fallback"), "plain failure")
         self.assertEqual(helper.udisks_message("", "fallback"), "fallback")
 
+class SlowUdisksTests(unittest.TestCase):
+    def setUp(self):
+        self.helper = load_helper_module()
+        self.helper.UDISKS_SETTLE = 0.0
+        self.out = []
+        self.helper.emit = self.out.append
+        self.calls = []
+        self.state = {"mounted": True, "open": True, "present": True, "late": set(), "stuck": set()}
+        self.helper.run_trusted = self.udisksctl
+        self.helper.run_tool = self.lsblk
+
+    def udisksctl(self, name, args, **kwargs):
+        self.calls.append(args[0])
+        step = args[0]
+        if step in self.state["stuck"]:
+            raise subprocess.TimeoutExpired(["udisksctl"] + list(args), kwargs.get("timeout", 60))
+        effect = {"mount": ("mounted", True), "unmount": ("mounted", False), "unlock": ("open", True),
+                  "lock": ("open", False), "power-off": ("present", False)}[step]
+        self.state[effect[0]] = effect[1]
+        if step in self.state["late"]:
+            raise subprocess.TimeoutExpired(["udisksctl"] + list(args), kwargs.get("timeout", 60))
+        out = "Mounted /dev/dm-3 at /run/media/me/USB" if step == "mount" else ""
+        if step == "unlock":
+            out = "Unlocked /dev/sdb1 as /dev/dm-3."
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    def lsblk(self, argv):
+        if not self.state["present"]:
+            return {"blockdevices": []}
+        inner = {"name": "dm-3", "path": "/dev/dm-3", "fstype": "ext4",
+                 "mountpoint": "/run/media/me/USB" if self.state["mounted"] else None}
+        return {"blockdevices": [{"name": "sdb", "path": "/dev/sdb", "fstype": None, "children": [
+            {"name": "sdb1", "path": "/dev/sdb1", "fstype": "crypto_LUKS", "children": [inner] if self.state["open"] else []}]}]}
+
+    def test_an_eject_whose_unmount_finishes_late_still_locks_and_powers_off(self):
+        self.state["late"] = {"unmount"}
+        self.helper.op_unmountdev({"id": 1, "device": "/dev/dm-3", "powerOff": True}, threading.Event())
+        self.assertEqual(self.calls, ["unmount", "lock", "power-off"])
+        self.assertEqual(self.out[-1], {"id": 1, "t": "done", "locked": True})
+
+    def test_a_lock_and_power_off_that_finish_late_are_reported_done(self):
+        self.state["late"] = {"lock", "power-off"}
+        self.helper.op_unmountdev({"id": 1, "device": "/dev/dm-3", "powerOff": True}, threading.Event())
+        self.assertEqual(self.out[-1], {"id": 1, "t": "done", "locked": True})
+
+    def test_an_unmount_still_running_is_not_reported_as_a_failure(self):
+        self.state["stuck"] = {"unmount"}
+        self.helper.op_unmountdev({"id": 1, "device": "/dev/dm-3", "powerOff": True}, threading.Event())
+        self.assertEqual(self.calls, ["unmount"], "nothing is locked or powered off while it may still be mounted")
+        self.assertEqual(self.out[-1]["code"], "ETIMEDOUT")
+        self.assertIn("may finish later", self.out[-1]["message"])
+
+    def test_a_mount_that_finishes_late_opens_the_drive(self):
+        self.state.update(mounted=False, late={"mount"})
+        self.helper.op_mountdev({"id": 1, "device": "/dev/dm-3"}, threading.Event())
+        self.assertEqual(self.out[-1], {"id": 1, "t": "done", "path": "/run/media/me/USB"})
+
+    def test_an_unlock_that_finishes_late_still_mounts(self):
+        self.state.update(mounted=False, open=False, late={"unlock"})
+        self.helper.op_unlockdev({"id": 1, "device": "/dev/sdb1", "passphrase": "secret"}, threading.Event())
+        self.assertEqual(self.calls, ["unlock", "mount"])
+        self.assertEqual(self.out[-1]["device"], "/dev/dm-3")
+        self.assertEqual(self.out[-1]["path"], "/run/media/me/USB")
+
+
 class ClipboardFormatTests(unittest.TestCase):
     def load_helper(self):
         import importlib.util
@@ -2219,9 +3426,39 @@ class WatchTests(HelperTestCase):
                 break
         self.assertIsNotNone(changed)
         unwatch_id = self.next_id()
-        self.helper.send({"id": unwatch_id, "op": "unwatch", "path": watch_dir})
+        self.helper.send({"id": unwatch_id, "op": "unwatch", "target": watch_id})
         final = self.helper.collect_until(watch_id)
         self.assertEqual(final[-1]["t"], "done")
+
+    def changes_for(self, ids, seconds=2.0):
+        seen = {i: [] for i in ids}
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            try:
+                obj = self.helper.q.get(timeout=max(0.01, deadline - time.time()))
+            except queue.Empty:
+                break
+            if obj.get("id") in seen:
+                seen[obj["id"]].append(obj["t"])
+        return seen
+
+    def test_two_watches_on_one_folder_are_independent(self):
+        watch_dir = self.path("shared")
+        os.makedirs(watch_dir)
+        first, second = self.next_id(), self.next_id()
+        self.helper.send({"id": first, "op": "watch", "path": watch_dir})
+        self.helper.send({"id": second, "op": "watch", "path": watch_dir})
+        time.sleep(0.3)
+        open(os.path.join(watch_dir, "one"), "w").close()
+        seen = self.changes_for([first, second])
+        self.assertEqual(seen[first], ["changed"], "a second pane does not end the first watch")
+        self.assertEqual(seen[second], ["changed"])
+        self.helper.send({"id": self.next_id(), "op": "unwatch", "target": first})
+        time.sleep(0.3)
+        open(os.path.join(watch_dir, "two"), "w").close()
+        seen = self.changes_for([first, second])
+        self.assertEqual(seen[first], ["done"])
+        self.assertEqual(seen[second], ["changed"], "one pane leaving keeps the other watching")
 
 class DesktopEntryTests(unittest.TestCase):
     def load_helper(self, data_home):

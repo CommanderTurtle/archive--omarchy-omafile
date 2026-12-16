@@ -21,7 +21,7 @@ class TranscodeTests(unittest.TestCase):
         self.binary = "/home/me/Omarchy install/bin/omarchy-transcode"
         self.which = self.enterContext(patch.object(
             self.helper.shutil, "which", side_effect=[self.wrapper, self.binary]))
-        self.isfile = self.enterContext(patch.object(self.helper.os.path, "isfile", return_value=True))
+        self.resolve = self.enterContext(patch.object(self.helper, "transcode_input", side_effect=lambda path: path))
         self.Popen = self.enterContext(patch.object(self.helper.subprocess, "Popen", return_value=Mock()))
 
     def call(self, paths):
@@ -59,7 +59,7 @@ class TranscodeTests(unittest.TestCase):
         self.Popen.assert_not_called()
 
     def test_missing_files_do_not_launch(self):
-        self.isfile.return_value = False
+        self.resolve.side_effect = FileNotFoundError(errno.ENOENT, "missing")
         self.assertEqual(self.call(["/tmp/missing.avif"])["code"], "ENOENT")
         self.Popen.assert_not_called()
 

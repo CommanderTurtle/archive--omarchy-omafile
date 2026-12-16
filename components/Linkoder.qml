@@ -28,8 +28,10 @@ QtObject {
         delete jobs[m.id]
         if (!available) return
         const error = m.url ? service.openLinkoderUrl(m.url) : ""
-        browser.statusText = m.url ? (error || "Opened link for " + name)
-          : m.copied === "fragment" ? "Copied fragment for " + name : "Copied full link for " + name
+        const message = m.url ? (error || "Opened link for " + name)
+          : m.copied === "fragment" ? "Copied fragment for " + name
+          : "Link for " + name + " is over 120,000 bytes, copied instead of opened"
+        browser.statusText = m.note && !error ? message + " (" + m.note + ")" : message
       },
       onError: m => {
         if (!jobs[m.id]) return

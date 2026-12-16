@@ -246,7 +246,6 @@ test('unrelated panes keep updating and manual refresh remains outside the autom
 
 test('operation-completion refresh consumes already queued notifications, without a redundant scan', () => {
   const c = pane();
-  // Use the real refresh entry point with a fake helper, rather than the counter.
   const source = fs.readFileSync(path.join(__dirname, '..', 'components', 'PaneView.qml'), 'utf8');
   vm.runInContext(source.match(/^  function refresh\([^]*?^  }/m)[0], c);
   c._softId = 0;

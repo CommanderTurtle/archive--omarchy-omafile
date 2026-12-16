@@ -1,6 +1,7 @@
 import QtQuick 6.11
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Model.js" as Model
 import "../Icons.js" as Icons
@@ -19,16 +20,17 @@ Column {
   property string openerMime: ""
   property string openerHandler: ""
 
-  signal applied()
+  signal applied(string path, var settled)
 
   readonly property real labelWidth: Style.space(100)
-  readonly property color fg: Color.popups.text
-  readonly property color dim: Util.alpha(Color.popups.text, 0.55)
-  readonly property bool isLink: info ? info.kind === "l" : false
+  readonly property color fg: Commons.Color.popups.text
+  readonly property color dim: Util.alpha(Commons.Color.popups.text, 0.55)
+  readonly property bool isLink: info ? (Number(info.mode) & 61440) === 40960 : false
   readonly property bool isRoot: identity ? identity.root === true : false
   readonly property bool isOwner: info && identity ? info.uid === identity.uid : false
-  readonly property bool canChmod: info !== null && !info.error && !isLink && (isOwner || isRoot)
-  readonly property bool canChown: isRoot && !isLink
+  readonly property bool held: info !== null && !info.error && !!info.pin
+  readonly property bool canChmod: held && !isLink && (isOwner || isRoot)
+  readonly property bool canChown: held && isRoot && !isLink
   readonly property int originalBits: info ? (Number(info.mode) & 4095) : 0
   readonly property int specialBits: info ? ((Number(info.mode) >> 9) & 7) : 0
 
@@ -37,6 +39,9 @@ Column {
   property string editOwner: ""
   property bool recursive: false
   property bool busy: false
+  property bool reading: false
+  property int guardGeneration: 0
+  property int inheritGeneration: 0
   property string errorText: ""
   property string tab: "general"
   property bool choosingOpener: false
@@ -45,10 +50,11 @@ Column {
   property bool inheritOpen: false
   property bool confirmOpen: false
   onEntryChanged: {
-    busy = false
     choosingOpener = false
     errorText = ""
     inheritNotice = ""
+    reading = false
+    inheritGeneration++
     probeFoldersAbove()
   }
 
@@ -60,9 +66,6 @@ Column {
   spacing: Style.space(12)
 
   onInfoChanged: resetEdits()
-
-  onIdentityChanged: probeFoldersAbove()
-  onTabChanged: probeFoldersAbove()
 
   function resetEdits() {
     editBits = info ? (Number(info.mode) & 4095) : 0
@@ -178,48 +181,23 @@ Column {
   readonly property bool authNeeded: ownerNeedsAuth || groupNeedsAuth
 
   property string guardFolder: ""
-  property int guardRevision: 0
   property string inheritNotice: ""
 
   readonly property bool pathGuarded: guardFolder !== "" && !canChown
-  readonly property bool ownerChangeEnabled: !isLink && (guardFolder === "" || canChown)
-  readonly property bool groupChangeEnabled: !isLink && (guardFolder === "" || canChmod
+  readonly property bool ownerChangeEnabled: held && !isLink && (guardFolder === "" || canChown)
+  readonly property bool groupChangeEnabled: held && !isLink && (guardFolder === "" || canChmod
     && (isRoot || (identity && identity.groups ? identity.groups.length > 0 : false)))
 
-  function foldersAbove(path) {
-    var out = []
-    var dir = Model.dirname(path)
-    while (out.indexOf(dir) < 0) {
-      out.push(dir)
-      if (dir === "/") break
-      dir = Model.dirname(dir)
-    }
-    return out
-  }
-
   function probeFoldersAbove() {
-    var revision = ++guardRevision
     guardFolder = ""
-    if (tab !== "security" || !service || !entry || !identity || isRoot) return
-    var folders = foldersAbove(String(entry.path || ""))
-    if (folders.length === 0) return
+    var generation = ++guardGeneration
+    if (!service || !entry) return
+    var path = String(entry.path || "")
+    if (path === "") return
     var home = String(Quickshell.env("HOME") || "")
-    service.statPaths(folders, function (items) {
-      if (revision !== panel.guardRevision) return
-      for (var i = 0; items && i < items.length; i++) {
-        var st = items[i]
-        if (!st || st.error) continue
-        var uid = Number(st.uid)
-        if (uid !== 0 && (!identity || uid !== Number(identity.uid))) {
-          panel.guardFolder = showFolder(String(st.path || ""), home)
-          return
-        }
-        var mode = Number(st.mode)
-        if ((mode & 18) !== 0 && (mode & 512) === 0) {
-          panel.guardFolder = showFolder(String(st.path || ""), home)
-          return
-        }
-      }
+    service.folderGuard(path, function (m) {
+      if (generation !== panel.guardGeneration || !panel.entry || String(panel.entry.path || "") !== path) return
+      panel.guardFolder = m && m.folder ? panel.showFolder(String(m.folder), home) : ""
     })
   }
 
@@ -228,6 +206,7 @@ Column {
   }
 
   function chooseOwner(name) {
+    if (busy) return
     errorText = ""
     inheritNotice = ""
     ownerMenuOpen = false
@@ -236,6 +215,7 @@ Column {
   }
 
   function chooseGroup(name) {
+    if (busy) return
     errorText = ""
     inheritNotice = ""
     groupMenuOpen = false
@@ -250,21 +230,25 @@ Column {
   }
 
   function inheritFrom() {
-    if (!service || !entry || busy) return
+    if (!service || !entry || busy || reading) return
     var source = inheritSource()
     if (source === "") {
       errorText = "Enter the path to copy permissions from"
       return
     }
-    var target = entry
-    busy = true
+    reading = true
     errorText = ""
+    var generation = ++inheritGeneration
     service.statPaths([source], function (items) {
-      if (panel.entry !== target) return
-      panel.busy = false
+      if (generation !== panel.inheritGeneration) return
+      panel.reading = false
       var from = items && items.length > 0 ? items[0] : null
       if (!from || from.error) {
         panel.errorText = "Could not read " + Model.basename(source)
+        return
+      }
+      if ((Number(from.mode) & 61440) === 40960) {
+        panel.errorText = "That path is a link. Enter the path it points to instead"
         return
       }
       var copy = panel.templatedBits(from)
@@ -277,24 +261,48 @@ Column {
       panel.inheritOpen = false
       if (panel.dirty) panel.confirmOpen = true
       else panel.errorText = "Those permissions are already the same here"
+    }, false, function () {
+      if (generation !== panel.inheritGeneration) return
+      panel.reading = false
+      panel.errorText = "Could not read " + Model.basename(source)
     })
   }
 
   function acceptConfirm() {
+    if (busy) return
     confirmOpen = false
     apply()
   }
 
   function cancelConfirm() {
+    if (busy) return
     confirmOpen = false
     resetEdits()
     errorText = ""
   }
 
-  function fail(m) {
-    busy = false
-    errorText = String((m && m.message) || (m && m.code) || "Could not apply the change")
-    applied()
+  function revert() {
+    if (busy) return
+    resetEdits()
+    errorText = ""
+  }
+
+  function reasonOf(m) {
+    var text = String((m && m.message) || (m && m.code) || "Could not apply the change")
+    var home = String(Quickshell.env("HOME") || "")
+    if (m && m.failed && String(m.failed) !== String(m.path || "")) text = text + " at " + showFolder(String(m.failed), home)
+    if (m && Number(m.changed) > 0)
+      text = withNote(text, Model.formatCount(m.changed, "item was", "items were") + " already changed.")
+    return text
+  }
+
+  function skippedNote(m) {
+    var count = m ? Number(m.skipped) || 0 : 0
+    if (count <= 0) return ""
+    var first = m.skippedPaths && m.skippedPaths.length > 0 ? String(m.skippedPaths[0]) : ""
+    var home = String(Quickshell.env("HOME") || "")
+    return "Could not open " + Model.formatCount(count, "folder", "folders") + " inside, so what is in them was not changed"
+      + (first !== "" ? ": " + showFolder(first, home) : "")
   }
 
   function withNote(reason, note) {
@@ -303,52 +311,60 @@ Column {
   }
 
   function apply() {
-    if (!service || !entry || busy || !dirty) return
+    if (!service || !entry || !held || busy || reading || !dirty) return
+    var job = {
+      service: service,
+      path: String(entry.path),
+      pin: String(info.pin),
+      owner: ownerDirty ? editOwner : "",
+      group: groupDirty ? editGroup : "",
+      ownerDirty: ownerDirty,
+      groupDirty: groupDirty,
+      privileged: authNeeded,
+      tree: recursive && entry.isDir === true && !authNeeded,
+      change: modeDirty ? Model.modeChange(originalBits, editBits) : null
+    }
     busy = true
     errorText = ""
-    var path = entry.path
-    var target = entry
-    var owner = ownerDirty ? editOwner : ""
-    var group = groupDirty ? editGroup : ""
-    var privileged = authNeeded
-    var pin = privileged && info && info.pin ? String(info.pin) : ""
-    var tree = recursive && entry.isDir && !privileged
     var written = null
-    var finish = function () {
-      if (panel.entry !== target) return
-      busy = false
-      applied()
+    var skipped = ""
+    var settle = function (message) {
+      var text = message || ""
+      if (skipped !== "") text = text === "" ? skipped : panel.withNote(text, skipped)
+      panel.errorText = text
+      panel.applied(job.path, function () { panel.busy = false })
     }
-    var failHere = function (m) {
-      if (panel.entry === target) panel.fail(m)
-    }
+    var failed = function (m) { settle(panel.reasonOf(m)) }
     var ownerFailed = function (m) {
       if (written === null) {
-        failHere(m)
+        failed(m)
         return
       }
-      var reason = (m && m.message) || (m && m.code) || ""
-      if (tree) {
-        failHere({ message: panel.withNote(reason, "The permission bits were already written.") })
+      var reason = panel.reasonOf(m)
+      if (job.tree) {
+        settle(panel.withNote(reason, "The permission bits were already written."))
         return
       }
-      service.changeMode(path, written.clear, written.set, false,
-        function () { failHere({ message: panel.withNote(reason, "The permission bits were put back.") }) },
-        function () { failHere({ message: panel.withNote(reason, "The permission bits were written and could not be put back.") }) })
+      job.service.changeMode(job.path, written.clear, written.set, false, job.pin, true,
+        function () { settle(panel.withNote(reason, "The permission bits were put back.")) },
+        function () { settle(panel.withNote(reason, "The permission bits were written and could not be put back.")) })
     }
     var changeOwnerNow = function () {
-      if (!group && !owner) {
-        finish()
+      if (!job.ownerDirty && !job.groupDirty) {
+        settle("")
         return
       }
-      service.changeOwner(path, owner, group, tree, privileged, pin, finish, ownerFailed)
+      job.service.changeOwner(job.path, job.owner, job.group, job.tree, job.privileged, job.pin, function (m) {
+        if (skipped === "") skipped = panel.skippedNote(m)
+        settle("")
+      }, ownerFailed)
     }
-    if (modeDirty) {
-      var change = Model.modeChange(originalBits, editBits)
-      service.changeMode(path, change.set, change.clear, tree, function () {
-        written = change
+    if (job.change !== null) {
+      job.service.changeMode(job.path, job.change.set, job.change.clear, job.tree, job.pin, false, function (m) {
+        written = job.change
+        skipped = panel.skippedNote(m)
         changeOwnerNow()
-      }, failHere)
+      }, failed)
     } else changeOwnerNow()
   }
 
@@ -440,7 +456,7 @@ Column {
         verticalAlignment: Text.AlignVCenter
         horizontalAlignment: Text.AlignHCenter
         text: panel.entry ? Icons.glyphFor(panel.entry) : ""
-        color: panel.entry && panel.entry.isDir ? Color.accent : Util.alpha(panel.fg, 0.8)
+        color: panel.entry && panel.entry.isDir ? Commons.Color.accent : Util.alpha(panel.fg, 0.8)
         font.family: Style.font.family
         font.pixelSize: Style.font.display
       }
@@ -612,7 +628,7 @@ Column {
           - Style.space(20)
         anchors.verticalCenter: parent.verticalCenter
         text: panel.editOwner !== "" ? panel.editOwner : (panel.info ? String(panel.info.owner || "") : "")
-        color: panel.ownerDirty ? Color.accent : panel.fg
+        color: panel.ownerDirty ? Commons.Color.accent : panel.fg
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
         elide: Text.ElideRight
@@ -622,6 +638,8 @@ Column {
         id: ownerChangeButton
         objectName: "ownerChangeButton"
         visible: panel.ownerChangeEnabled
+        enabled: !panel.busy
+        opacity: enabled ? 1 : 0.4
         anchors.verticalCenter: parent.verticalCenter
         text: panel.ownerMenuOpen ? "Close" : "Change"
         bordered: true
@@ -632,6 +650,7 @@ Column {
       }
 
       Text {
+        id: ownerChangeLabel
         objectName: "ownerChangeLabel"
         textFormat: Text.PlainText
         visible: !panel.ownerChangeEnabled
@@ -646,6 +665,7 @@ Column {
     ChoiceList {
       objectName: "ownerChoices"
       width: parent.width
+      enabled: !panel.busy
       guard: panel.pathGuarded
       visible: panel.ownerMenuOpen
       options: panel.ownerMenuOpen ? panel.ownerOptions() : []
@@ -653,18 +673,6 @@ Column {
       onPicked: function (value) { panel.chooseOwner(value) }
     }
 
-    Text {
-      objectName: "ownerNote"
-      textFormat: Text.PlainText
-      width: parent.width
-      visible: !panel.canChown
-      text: panel.isLink ? "Open the link target to hand it to another account"
-        : "Only root can hand an item to another account"
-      color: panel.dim
-      font.family: Style.font.family
-      font.pixelSize: Style.font.caption
-      wrapMode: Text.Wrap
-    }
 
     Row {
       width: parent.width
@@ -688,7 +696,7 @@ Column {
           - Style.space(20)
         anchors.verticalCenter: parent.verticalCenter
         text: panel.editGroup !== "" ? panel.editGroup : (panel.info ? String(panel.info.group || "") : "")
-        color: panel.groupDirty ? Color.accent : panel.fg
+        color: panel.groupDirty ? Commons.Color.accent : panel.fg
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
         elide: Text.ElideRight
@@ -698,6 +706,8 @@ Column {
         id: groupChangeButton
         objectName: "groupChangeButton"
         visible: panel.groupChangeEnabled
+        enabled: !panel.busy
+        opacity: enabled ? 1 : 0.4
         anchors.verticalCenter: parent.verticalCenter
         text: panel.groupMenuOpen ? "Close" : "Change"
         bordered: true
@@ -708,6 +718,7 @@ Column {
       }
 
       Text {
+        id: groupChangeLabel
         objectName: "groupChangeLabel"
         textFormat: Text.PlainText
         visible: !panel.groupChangeEnabled
@@ -722,6 +733,7 @@ Column {
     ChoiceList {
       objectName: "groupChoices"
       width: parent.width
+      enabled: !panel.busy
       guard: panel.pathGuarded
       visible: panel.groupMenuOpen
       options: panel.groupMenuOpen ? panel.groupOptions() : []
@@ -731,14 +743,11 @@ Column {
 
 
     Text {
-      objectName: "groupNote"
+      objectName: "ownerNote"
       textFormat: Text.PlainText
       width: parent.width
-      visible: !panel.canChmod
-      text: panel.isLink ? "Open the link target to change its group"
-        : (panel.info && panel.info.owner
-          ? "Only the owner, " + String(panel.info.owner) + ", can set a group"
-          : "Only the owner can set a group")
+      visible: panel.isLink
+      text: "Open the link target to change its owner or group"
       color: panel.dim
       font.family: Style.font.family
       font.pixelSize: Style.font.caption
@@ -751,7 +760,7 @@ Column {
       visible: panel.specialBits !== 0 && (panel.ownerDirty || panel.groupDirty)
       textFormat: Text.PlainText
       text: "Handing this item to another account or group clears its setuid and setgid bits."
-      color: Color.urgent
+      color: Commons.Color.urgent
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
       wrapMode: Text.WordWrap
@@ -826,17 +835,17 @@ Column {
                 width: Style.space(18)
                 height: Style.space(18)
                 radius: Math.min(Style.cornerRadius, Style.space(5))
-                color: cell.on ? Color.accent : "transparent"
+                color: cell.on ? Commons.Color.accent : "transparent"
                 opacity: panel.canChmod ? 1 : 0.5
                 border.width: Math.max(1, Style.space(1))
-                border.color: cell.changed ? Color.accent : Util.alpha(panel.fg, 0.4)
+                border.color: cell.changed ? Commons.Color.accent : Util.alpha(panel.fg, 0.4)
 
                 Text {
                   textFormat: Text.PlainText
                   anchors.centerIn: parent
                   visible: cell.on
                   text: "✓"
-                  color: Color.popups.background
+                  color: Commons.Color.popups.background
                   font.family: Style.font.family
                   font.pixelSize: Style.font.bodySmall
                   font.bold: true
@@ -845,8 +854,8 @@ Column {
 
               MouseArea {
                 anchors.fill: parent
-                enabled: panel.canChmod
-                cursorShape: panel.canChmod ? Qt.PointingHandCursor : Qt.ArrowCursor
+                enabled: panel.canChmod && !panel.busy
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: panel.toggleBit(matrixRow.index, cell.index)
               }
             }
@@ -911,17 +920,17 @@ Column {
               width: Style.space(18)
               height: Style.space(18)
               radius: Math.min(Style.cornerRadius, Style.space(5))
-              color: specialCell.on ? Color.accent : "transparent"
+              color: specialCell.on ? Commons.Color.accent : "transparent"
               opacity: panel.canChmod ? 1 : 0.5
               border.width: Math.max(1, Style.space(1))
-              border.color: specialCell.changed ? Color.accent : Util.alpha(panel.fg, 0.4)
+              border.color: specialCell.changed ? Commons.Color.accent : Util.alpha(panel.fg, 0.4)
 
               Text {
                 textFormat: Text.PlainText
                 anchors.centerIn: parent
                 visible: specialCell.on
                 text: "\u2713"
-                color: Color.popups.background
+                color: Commons.Color.popups.background
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
                 font.bold: true
@@ -930,8 +939,8 @@ Column {
 
             MouseArea {
               anchors.fill: parent
-              enabled: panel.canChmod
-              cursorShape: panel.canChmod ? Qt.PointingHandCursor : Qt.ArrowCursor
+              enabled: panel.canChmod && !panel.busy
+              cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
               onClicked: panel.toggleSpecial(specialCell.bit)
             }
           }
@@ -958,7 +967,7 @@ Column {
         width: parent.width - panel.labelWidth - Style.space(10)
         text: panel.modeDigits + "   "
           + Model.formatMode(((panel.info ? Number(panel.info.mode) : 0) & ~511) | panel.editBits)
-        color: panel.modeDirty ? Color.accent : panel.fg
+        color: panel.modeDirty ? Commons.Color.accent : panel.fg
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
       }
@@ -969,6 +978,8 @@ Column {
       text: "Inherit from"
       bordered: true
       visible: !panel.isLink
+      enabled: !panel.busy
+      opacity: enabled ? 1 : 0.4
       onClicked: {
         panel.inheritOpen = !panel.inheritOpen
         if (panel.inheritOpen) Qt.callLater(function () { inheritPathField.forceActiveFocus() })
@@ -989,8 +1000,10 @@ Column {
           objectName: "inheritUseButton"
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
-          text: panel.busy ? "Reading" : "Use"
+          text: panel.reading ? "Reading" : "Use"
           bordered: true
+          enabled: !panel.busy
+          opacity: enabled ? 1 : 0.4
           onClicked: panel.inheritFrom()
         }
 
@@ -1001,6 +1014,7 @@ Column {
           anchors.right: inheritUseButton.left
           anchors.rightMargin: Style.space(10)
           anchors.verticalCenter: parent.verticalCenter
+          enabled: !panel.busy
           placeholderText: "Absolute path to copy permissions from"
           onAccepted: panel.inheritFrom()
           Keys.onEscapePressed: panel.inheritOpen = false
@@ -1037,6 +1051,8 @@ Column {
       width: parent.width
       visible: !panel.canChmod
       text: panel.isLink ? "Open the link target to change its permissions"
+        : panel.info !== null && !panel.info.error && !panel.held
+          ? "Omafile could not open this item safely, so its permissions cannot be changed here"
         : "Only the owner can change these permissions"
       color: panel.dim
       font.family: Style.font.family
@@ -1048,10 +1064,12 @@ Column {
       objectName: "recursiveToggle"
       width: parent.width
       visible: panel.canChmod && panel.entry !== null && panel.entry.isDir && !panel.authNeeded
+      enabled: !panel.busy
+      opacity: enabled ? 1 : 0.4
       label: "Apply to enclosed items"
       description: "Also change everything inside this folder"
       checked: panel.recursive
-      onClicked: panel.recursive = !panel.recursive
+      onClicked: if (!panel.busy) panel.recursive = !panel.recursive
     }
 
     Text {
@@ -1072,7 +1090,7 @@ Column {
       width: parent.width
       visible: panel.pathGuarded
       text: "a folder in this path can be changed by others"
-      color: Color.urgent
+      color: Commons.Color.urgent
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
       wrapMode: Text.Wrap
@@ -1084,7 +1102,7 @@ Column {
       width: parent.width
       visible: panel.pathGuarded
       text: panel.guardFolder
-      color: Color.urgent
+      color: Commons.Color.urgent
       font.family: Style.font.family
       font.pixelSize: Style.font.caption
       elide: Text.ElideMiddle
@@ -1096,7 +1114,7 @@ Column {
       width: parent.width
       visible: panel.errorText !== ""
       text: panel.errorText
-      color: Color.urgent
+      color: Commons.Color.urgent
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
       wrapMode: Text.Wrap
@@ -1112,6 +1130,7 @@ Column {
       Button {
         objectName: "confirmYes"
         text: panel.busy ? "Applying" : "Yes"
+        enabled: !panel.busy
         bordered: true
         selected: true
         onClicked: panel.acceptConfirm()
@@ -1120,8 +1139,10 @@ Column {
       Button {
         objectName: "confirmCancel"
         text: "Cancel"
+        enabled: !panel.busy
+        opacity: enabled ? 1 : 0.4
         bordered: true
-        foreground: Color.urgent
+        foreground: Commons.Color.urgent
         onClicked: panel.cancelConfirm()
       }
 
@@ -1145,17 +1166,18 @@ Column {
       Button {
         objectName: "applyPermissions"
         text: panel.busy ? "Applying" : "Apply"
+        enabled: !panel.busy
         bordered: true
         onClicked: panel.apply()
       }
 
       Button {
+        objectName: "revertPermissions"
         text: "Revert"
+        enabled: !panel.busy
+        opacity: enabled ? 1 : 0.4
         bordered: true
-        onClicked: {
-          panel.resetEdits()
-          panel.errorText = ""
-        }
+        onClicked: panel.revert()
       }
     }
   }
@@ -1182,7 +1204,7 @@ Column {
       width: parent.width
       visible: panel.errorText !== ""
       text: panel.errorText
-      color: Color.urgent
+      color: Commons.Color.urgent
       font.family: Style.font.family
       font.pixelSize: Style.font.bodySmall
       wrapMode: Text.Wrap

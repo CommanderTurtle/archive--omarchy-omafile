@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Wayland
 import Quickshell.Hyprland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 import "components"
@@ -217,13 +218,11 @@ Item {
       required property int slot
       visible: true
       title: Model.windowTitle(slot)
-      color: Color.background
+      color: Commons.Color.background
       implicitWidth: 1100
       implicitHeight: 720
       minimumSize: Qt.size(640, 420)
 
-      // Removing the row destroys this native window. Let Qt finish delivering
-      // its hide event first; a queued method dies with its original delegate.
       function finishNativeClose() {
         if (!visible && !host.closingFromHost && !host.switchingSurface && !host.asPopup
             && (!host.browsers[slot] || host.browsers[slot] === windowLoader.item))
@@ -252,7 +251,7 @@ Item {
       required property var modelData
       visible: true
       title: host.pickerTitle
-      color: Color.background
+      color: Commons.Color.background
       implicitWidth: 1100
       implicitHeight: 720
       minimumSize: Qt.size(640, 420)
@@ -306,11 +305,15 @@ Item {
 
     Rectangle {
       anchors.fill: parent
-      color: Util.alpha(Color.background, 0.55)
+      color: Util.alpha(Commons.Color.background, 0.55)
 
       MouseArea {
         anchors.fill: parent
-        onClicked: host.requestClose()
+        onClicked: {
+          var browser = popupLoader.item
+          if (browser && browser.holdsUnsaved) browser.requestClose()
+          else host.requestClose()
+        }
       }
     }
 
@@ -318,10 +321,10 @@ Item {
       anchors.centerIn: parent
       width: Math.min(parent.width - Style.space(80), Style.space(1100))
       height: Math.min(parent.height - Style.space(80), Style.space(760))
-      color: Color.background
+      color: Commons.Color.background
       radius: Style.cornerRadius
       border.width: Math.max(1, Style.space(1))
-      border.color: Color.popups.border
+      border.color: Commons.Color.popups.border
       clip: true
 
       MouseArea { anchors.fill: parent }

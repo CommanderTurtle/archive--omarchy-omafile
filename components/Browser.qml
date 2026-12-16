@@ -2,6 +2,7 @@ import QtQuick 6.11
 import QtQuick.Controls
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Model.js" as Model
 import "../Icons.js" as Icons
@@ -108,15 +109,6 @@ Item {
   ArchivePanel {
     id: archivePanel
     browser: root
-    font.family: Style.font.family
-    palette.window: Color.popups.background
-    palette.windowText: Color.popups.text
-    palette.base: Color.menu.background
-    palette.text: Color.menu.text
-    palette.button: Color.menu.background
-    palette.buttonText: Color.menu.text
-    palette.highlight: Color.menu.selectedBackground
-    palette.highlightedText: Color.menu.selectedText
   }
   property bool transfersOpen: false
   property bool transfersMinimized: false
@@ -288,7 +280,6 @@ Item {
   property var closedTabs: []
 
   function closeTab(side, index) {
-    if (index < 0 || index >= tabsFor(side).length) return
     storeCurrentTab(side)
     var list = tabsFor(side).slice()
     if (list.length <= 1) {
@@ -433,7 +424,12 @@ Item {
   function close() {
     root.closeRequested()
   }
+  readonly property bool holdsUnsaved: textEditor.dirty
   function requestClose() {
+    if (textEditor.dirty) {
+      textEditor.requestClose()
+      return
+    }
     if (pickerRequest) answerPick({ ok: false })
     rememberSession()
     root.dismissRequested()
@@ -444,9 +440,12 @@ Item {
   readonly property bool pickSaving: picking && (pick.mode === "save" || pick.mode === "savefiles")
   readonly property bool pickNeedsName: picking && pick.mode === "save"
   property int pickFilter: -1
+  property bool pickInputHeld: false
+  property bool pickTypedEarly: false
+  readonly property int pickKeyDelay: 600
   readonly property var pickBlockedActions: ({
     cut: true, paste: true, rename: true, trash: true, delete: true, restore: true, emptytrash: true,
-    extract: true, compress: true, transcode: true, properties: true, newfile: true, newlink: true, terminal: true, agent: true,
+    extract: true, compress: true, transcode: true, edittext: true, duplicates: true, properties: true, newfile: true, newlink: true, terminal: true, agent: true,
     openwith: true, editor: true, undo: true, redo: true, drop: true, transfer: true,
     "place:emptytrash": true, "place:clearrecent": true, "place:properties": true
   })
@@ -474,6 +473,13 @@ Item {
     if (sevenProbe && service) service.cancel(sevenProbe)
     cancelPreviewRead()
     if (pickerRequest) answerPick({ ok: false })
+    stopUsageScan()
+    releasePropsPin()
+  }
+
+  onDialogModeChanged: if (dialogMode !== "properties") {
+    stopUsageScan()
+    releasePropsPin()
   }
 
   function answerPick(result) {
@@ -548,12 +554,32 @@ Item {
     var name = String(pick.currentName || "")
     if (!name && pick.currentFile) name = Model.basename(String(pick.currentFile))
     pickNameField.text = name
-    if (pickNeedsName) {
-      pickNameField.forceActiveFocus()
-      var dot = name.lastIndexOf(".")
-      if (dot > 0) pickNameField.select(0, dot)
-      else pickNameField.selectAll()
-    } else keyCatcher.forceActiveFocus()
+    keyCatcher.forceActiveFocus()
+    pickTypedEarly = false
+    pickInputHeld = true
+    pickHoldTimer.restart()
+  }
+
+  function holdPickKey() {
+    pickTypedEarly = true
+    pickHoldTimer.restart()
+  }
+
+  function releasePickInput() {
+    pickInputHeld = false
+    if (!picking) return
+    if (pickTypedEarly)
+      statusText = pickNeedsName ? "Ignored typing from before the chooser opened. Click the name to type one"
+        : "Ignored typing from before the chooser opened"
+    else if (pickNeedsName) focusPickName()
+  }
+
+  function focusPickName() {
+    var name = String(pickNameField.text || "")
+    pickNameField.forceActiveFocus()
+    var dot = name.lastIndexOf(".")
+    if (dot > 0) pickNameField.select(0, dot)
+    else pickNameField.selectAll()
   }
 
   function completePick(paths) {
@@ -582,7 +608,7 @@ Item {
   }
 
   function acceptPick(entries) {
-    if (!picking) return
+    if (!picking || pickInputHeld) return
     var p = activePane()
     if (pick.mode === "save") {
       var name = String(pickNameField.text || "").trim()
@@ -650,7 +676,12 @@ Item {
     completePick(pick.multiple ? files : [files[0]])
   }
   function showDialog(mode, title, value, payload) {
+    if (propsApplying) return
     if (dialogMode === "unlock") forgetUnlock()
+    if (mode === "settings") {
+      editorOwnTyping = false
+      if (service) service.refreshDefaults()
+    }
     dialogMode = mode
     dialogTitle = title
     dialogValue = value || ""
@@ -690,13 +721,14 @@ Item {
       } else if (dialogMode === "unlock") {
         root.forgetPassphrase()
         unlockField.forceActiveFocus()
+      } else if (dialogMode === "editorpick") {
+        editorCustomField.text = ""
+        keyCatcher.forceActiveFocus()
       }
     })
   }
   function forgetPassphrase() {
     unlockField.text = ""
-    unlockField.editUndo = []
-    unlockField.editRedo = []
   }
   function forgetUnlock() {
     forgetPassphrase()
@@ -704,10 +736,7 @@ Item {
     unlockFailed = false
   }
   function closeDialog() {
-    if (dialogMode === "properties") {
-      stopUsageScan()
-      releasePropsPin()
-    }
+    if (propsApplying) return
     if (dialogMode === "unlock") forgetUnlock()
     dialogMode = ""
     dialogPayload = null
@@ -998,8 +1027,16 @@ Item {
   function performTrash(paths) {
     if (!pickAllows("trash")) return
     var p = activePane()
-    service.trashPaths(paths, function () { p.refresh() }, null)
-    statusText = Model.formatCount(paths.length, "item moved to trash", "items moved to trash")
+    service.trashPaths(paths, function (m) {
+      p.refresh()
+      var results = m && m.results ? m.results : []
+      var ok = root.countOk(results)
+      root.statusText = ok === paths.length
+        ? Model.formatCount(ok, "item moved to trash", "items moved to trash")
+        : (ok === 0 ? "Could not move to trash" : "Moved " + ok + " of " + paths.length + " to trash") + root.firstProblem(results)
+    }, function (m) {
+      root.statusText = "Could not move to trash: " + String((m && m.message) || "unknown error")
+    })
   }
   function askDelete(paths) {
     if (!pickAllows("delete")) return
@@ -1014,26 +1051,47 @@ Item {
   }
   function performDelete(paths) {
     if (!pickAllows("delete")) return
-    service.deletePaths(paths, function () { root.refreshPanes() }, null)
-    statusText = Model.formatCount(paths.length, "item deleted", "items deleted")
+    service.deletePaths(paths, function (m) {
+      root.refreshPanes()
+      var results = m && m.results ? m.results : []
+      var ok = root.countOk(results)
+      root.statusText = ok === paths.length
+        ? Model.formatCount(ok, "item deleted", "items deleted")
+        : (ok === 0 ? "Could not delete" : "Deleted " + ok + " of " + paths.length) + root.firstProblem(results)
+    }, function (m) {
+      root.statusText = "Could not delete: " + String((m && m.message) || "unknown error")
+    })
+  }
+  function countOk(results) {
+    var ok = 0
+    var list = results || []
+    for (var i = 0; i < list.length; i++) if (list[i] && list[i].ok) ok++
+    return ok
+  }
+  function firstProblem(results) {
+    var list = results || []
+    for (var i = 0; i < list.length; i++)
+      if (list[i] && list[i].ok === false) return ": " + String(list[i].message || "failed")
+    return ""
   }
   function restorablePaths() {
     var p = activePane()
     var paths = p.selectedPaths()
     if (paths.length === 0 && p.cursorEntry()) paths = [p.cursorEntry().path]
-    return Model.trashItemNames(paths, trashRoot())
+    var top = trashRoot()
+    return paths.filter(function (path) { return Model.trashItemNames([path], top).length === 1 })
   }
   function doRestore() {
     if (!pickAllows("restore")) return
-    var names = restorablePaths()
-    if (names.length === 0 || !service) return
-    service.restoreFromTrash(names, function (m) {
+    var paths = restorablePaths()
+    if (paths.length === 0 || !service) return
+    service.restoreFromTrash(paths, function (m) {
       var ok = 0
       var results = m && m.results ? m.results : []
       for (var i = 0; i < results.length; i++) if (results[i].ok) ok++
-      root.statusText = ok === names.length
+      root.statusText = ok === paths.length
         ? Model.formatCount(ok, "item restored", "items restored")
-        : "Restored " + ok + " of " + names.length
+        : "Restored " + ok + " of " + paths.length + root.firstProblem(results)
       root.refreshPanes()
     }, function (m) {
       root.statusText = String(m && m.message ? m.message : "Could not restore")
@@ -1053,20 +1111,21 @@ Item {
   function askClearRecent() {
     if (picking || !service) return
     confirmAction = "clearrecent"
-    confirm.message = "Clear all local files and folders from Recent? The files and folders will stay on disk."
+    confirm.message = "Clear all local files and folders from Recent, and Omafile's recent folders? The files and folders will stay on disk."
     confirm.confirmText = "Clear Recent"
     dialogPayload = null
     confirm.opened = true
   }
   function forgetRecent(paths) {
     if (picking || !service || (paths !== null && !paths.length)) return
-    service.forgetRecent(paths, function () {
-      root.statusText = paths === null ? "Recent cleared" : "Removed from Recent"
+    service.forgetRecent(paths, function (m) {
+      if (paths === null) root.statusText = m.removed > 0 ? "Recent cleared" : "No files in Recent, recent folders cleared"
+      else root.statusText = m.removed > 0 ? "Removed from Recent" : "Nothing removed, already gone from Recent"
     }, function (m) { root.statusText = m.message || "Could not update Recent" })
   }
   function performEmptyTrash() {
     if (!service) return
-    service.emptyTrash(function () {
+    service.emptyTrash(function (m) {
       var panes = split ? [paneA, paneB] : [paneA]
       for (var i = 0; i < panes.length; i++) {
         var p = panes[i]
@@ -1074,8 +1133,14 @@ Item {
         if (!p.virtualView && top !== "" && Model.normalizePath(p.path) !== top) p.navigate(top)
         else p.refresh()
       }
+      var left = Number(m && m.left) || 0
+      var failed = m && m.failed ? m.failed : []
+      root.statusText = left === 0 ? "Trash emptied"
+        : "Could not empty the trash: " + Model.formatCount(left, "item", "items") + " left"
+          + (failed.length > 0 ? ". " + String(failed[0].message || "") : "")
+    }, function (m) {
+      root.statusText = "Could not empty the trash: " + String((m && m.message) || "unknown error")
     })
-    statusText = "Trash emptied"
   }
   function doRename() {
     if (!pickAllows("rename")) return
@@ -1108,13 +1173,27 @@ Item {
     return boolSetting("extractOnOpen", false) && Model.isArchive(entry)
   }
 
-  function archiveTargets(entry) {
+  function selectionTargets(entry) {
+    if (!entry) return []
     var p = activePane()
     var sel = p ? p.selectedEntries : []
+    for (var i = 0; i < sel.length; i++) if (sel[i].path === entry.path) {
+      var out = []
+      for (var j = 0; j < sel.length; j++) out.push(sel[j])
+      return out
+    }
+    return [entry]
+  }
+
+  function targetPaths(entries) {
+    var out = []
+    for (var i = 0; i < entries.length; i++) out.push(entries[i].path)
+    return out
+  }
+
+  function archiveTargets(entry) {
+    var source = selectionTargets(entry)
     var list = []
-    var inSelection = false
-    for (var i = 0; i < sel.length; i++) if (entry && sel[i].path === entry.path) inSelection = true
-    var source = inSelection ? sel : (entry ? [entry] : [])
     for (var j = 0; j < source.length; j++) if (Model.isArchive(source[j])) list.push(source[j])
     return list
   }
@@ -1197,21 +1276,10 @@ Item {
     })
   }
 
-  function openWithTargets(entry) {
-    var p = activePane()
-    if (!entry) return []
-    if (!p) return [entry]
-    var sel = p.selectedEntries
-    for (var i = 0; i < sel.length; i++) if (sel[i].path === entry.path) return sel
-    return [entry]
-  }
-
   function transcodeTargets(entry) {
-    var list = openWithTargets(entry)
-    var out = []
-    for (var i = 0; i < list.length; i++)
-      if (Model.isTranscodable(list[i])) out.push(list[i])
-    return out
+    var p = activePane()
+    if (!p || p.virtualView || paneInTrash(p)) return []
+    return selectionTargets(entry).filter(Model.isTranscodable)
   }
 
   function launchTranscode(entry) {
@@ -1232,6 +1300,192 @@ Item {
   function afterLaunch() {
     if (popupMode) requestClose()
   }
+
+  function editText(entry) {
+    if (!entry || !service || !pickAllows("edittext")) return
+    if (!Model.textEditable(entry)) {
+      statusText = entry.isDir ? "Folders cannot be edited as text" : "Omafile only edits text files up to 1 MB"
+      return
+    }
+    closeMenu()
+    if (previewOpen) closePreview()
+    textEditor.openFile(entry.path, entry.name)
+  }
+
+  function findDuplicates(entry) {
+    if (!service || !pickAllows("duplicates")) return
+    var p = activePane()
+    closeMenu()
+    if (previewOpen) closePreview()
+    if (entry && !entry.isDir) {
+      var folder = Model.dirname(entry.path)
+      var look = home && Model.isWithin(entry.path, home) ? home : folder
+      duplicates.start(entry.path, look, p.showHidden)
+      return
+    }
+    duplicates.start("", entry && entry.isDir ? entry.path : (p.realPath || p.path), p.showHidden)
+  }
+
+  function revealFile(path) {
+    var p = activePane()
+    var folder = Model.dirname(path)
+    if (p.path !== folder) p.navigate(folder)
+    selectTimer.pendingName = Model.basename(path)
+    selectTimer.pendingPane = p
+    selectTimer.restart()
+  }
+
+  property string editorPick: "omarchy"
+  property bool editorPickAlso: false
+  property string editorPickError: ""
+  property bool editorOwnTyping: false
+  readonly property bool editorPickCanAlso: {
+    if (editorPick.indexOf("app:") !== 0 || !service) return false
+    var known = Model.knownEditor(editorPick.substring(4))
+    return known !== null && known.omarchy === true && known.id !== service.omarchyEditor
+  }
+  readonly property string editorSettingValue: {
+    if (!service) return ""
+    if (service.editorChoice === "omarchy") return "omarchy"
+    if (service.editorChoice === "omafile") return "omafile"
+    var command = service.editorCommand
+    if (!editorOwnTyping && command && Model.knownEditor(command) && service.programsFound[command] === true) return "app:" + command
+    return command || editorOwnTyping ? "own" : ""
+  }
+
+  function requestEditor(entries) {
+    if (!service || entries.length === 0) return
+    service.editorPlan(function (plan) {
+      if (plan.ask) {
+        root.askEditor(entries, String(plan.error || ""))
+        return
+      }
+      root.openInEditor(plan, entries)
+    })
+  }
+
+  function openInEditor(plan, entries) {
+    var paths = targetPaths(entries)
+    if (plan.mode === "omafile") {
+      if (entries.length === 1 && Model.textEditable(entries[0])) {
+        editText(entries[0])
+        return
+      }
+      service.launchEditor({ mode: "omarchy" }, paths)
+      statusText = "Opened in Omarchy's default editor. Omafile's editor edits one text file at a time"
+      afterLaunch()
+      return
+    }
+    service.launchEditor(plan, paths)
+    afterLaunch()
+  }
+
+  function askEditor(entries, badCommand) {
+    if (service) service.refreshDefaults()
+    editorPick = "omarchy"
+    editorPickAlso = false
+    editorPickError = badCommand ? "\u201c" + badCommand + "\u201d is not a command Omafile can find. Pick an editor instead." : ""
+    showDialog("editorpick", "Open in editor", "", { entries: entries })
+  }
+
+  function editorPickOptions() {
+    var out = [{ value: "omarchy", label: "Omarchy's default, " + Model.editorName(service ? service.omarchyEditor : "nvim"),
+      description: "Follows omarchy default editor" },
+      { value: "omafile", label: "Omafile's editor",
+        description: "Edits a text file right here. Folders and other files open in Omarchy's default" }]
+    var apps = service ? service.editorApps : []
+    for (var i = 0; i < apps.length; i++)
+      out.push({ value: "app:" + apps[i].id, label: apps[i].name, description: apps[i].terminal ? "Opens in your terminal" : "" })
+    out.push({ value: "own", label: "A command you type", description: "Anything on your PATH, such as code --new-window" })
+    return out
+  }
+
+  function chooseEditorPick(value) {
+    editorPick = value
+    editorPickAlso = false
+    if (value === "own") Qt.callLater(function () { editorCustomField.forceActiveFocus() })
+    else keyCatcher.forceActiveFocus()
+  }
+
+  function moveEditorPick(delta) {
+    var options = editorPickOptions()
+    var index = 0
+    for (var i = 0; i < options.length; i++) if (options[i].value === editorPick) index = i
+    chooseEditorPick(options[Math.max(0, Math.min(options.length - 1, index + delta))].value)
+  }
+
+  function finishEditorPick(job, plan) {
+    if (dialogMode === "editorpick" && dialogPayload === job) closeDialog()
+    openInEditor(plan, job.entries)
+  }
+
+  function submitEditorPick() {
+    var job = dialogPayload
+    if (!service || !job || !job.entries) return
+    if (editorPick === "omarchy" || editorPick === "omafile") {
+      applySettingNow("editorChoice", editorPick)
+      finishEditorPick(job, { mode: editorPick })
+      return
+    }
+    if (editorPick.indexOf("app:") === 0) {
+      var id = editorPick.substring(4)
+      if (editorPickAlso && editorPickCanAlso) service.setOmarchyEditor(id)
+      applySettingNow("editor", id)
+      applySettingNow("editorChoice", "own")
+      finishEditorPick(job, { mode: "own", command: id })
+      return
+    }
+    var typed = String(editorCustomField.text || "").trim()
+    if (!typed) {
+      editorPickError = "Type a command, or pick an editor."
+      return
+    }
+    service.checkProgram(typed, function (found) {
+      if (root.dialogMode !== "editorpick" || root.dialogPayload !== job) return
+      if (!found) {
+        root.editorPickError = "\u201c" + typed + "\u201d is not a command Omafile can find."
+        return
+      }
+      root.applySettingNow("editor", typed)
+      root.applySettingNow("editorChoice", "own")
+      root.finishEditorPick(job, { mode: "own", command: typed })
+    })
+  }
+
+  function editorSettingOptions() {
+    var out = [{ label: "Ask the first time", value: "" },
+      { label: "Omarchy's default, " + Model.editorName(service ? service.omarchyEditor : "nvim"), value: "omarchy" },
+      { label: "Omafile's editor", value: "omafile" }]
+    var apps = service ? service.editorApps : []
+    for (var i = 0; i < apps.length; i++) out.push({ label: apps[i].name, value: "app:" + apps[i].id })
+    out.push({ label: "A command you type", value: "own" })
+    return out
+  }
+
+  function chooseEditorSetting(value) {
+    editorOwnTyping = value === "own"
+    if (value === "") {
+      applySettingNow("editorChoice", "")
+      applySettingNow("editor", "")
+    } else if (value === "omarchy" || value === "omafile") applySettingNow("editorChoice", value)
+    else if (value.indexOf("app:") === 0) {
+      applySettingNow("editor", value.substring(4))
+      applySettingNow("editorChoice", "own")
+    } else applySettingNow("editorChoice", "own")
+  }
+
+  function saveEditorCommand(text) {
+    applySettingNow("editor", String(text || "").trim())
+    applySettingNow("editorChoice", "own")
+  }
+
+  function agentPlaceholder() {
+    if (!service) return ""
+    var fallback = Model.agentChoice("", service.omarchyAgent, service.omarchyAgentFound, service.claudeAvailable)
+    if (fallback.source === "omarchy") return "Omarchy's default, " + fallback.name
+    if (fallback.source === "claude") return "Claude Code"
+    return "None installed. Type a command"
+  }
   function isBookmarked(path) {
     if (!service) return false
     var list = service.pinned
@@ -1242,7 +1496,7 @@ Item {
     if (!entry || !entry.linkTarget) return
     var p = activePane()
     var target = String(entry.linkTarget)
-    if (target.charAt(0) !== "/") target = Model.normalizePath(Model.joinPath(p.path, target))
+    if (target.charAt(0) !== "/") target = Model.normalizePath(Model.joinPath(Model.dirname(entry.path), target))
     if (entry.isDir) {
       p.navigate(target, true)
       return
@@ -1265,6 +1519,9 @@ Item {
       items.push({ key: "open", label: "Open", glyph: Icons.actionGlyph("open"), hint: "Enter" })
       items.push({ key: "openwith", label: "Open with", glyph: Icons.actionGlyph("open") })
       items.push({ key: "editor", label: "Open in editor", glyph: Icons.actionGlyph("editor") })
+      var inTrash = Model.isTrashPath(entry.path, trashRoot())
+      if (!inTrash && Model.textEditable(entry))
+        items.push({ key: "edittext", label: "Edit", glyph: Icons.actionGlyph("rename"), hint: "Ctrl+E" })
       if (linkoder.canLink(entry))
         items.push({ key: "linkoder", kind: "linkoder", label: "", glyph: "" })
       if (!picking && sevenEnabled && sevenExtensions.length) {
@@ -1285,7 +1542,7 @@ Item {
       items.push({ key: "paste", label: "Paste", glyph: Icons.actionGlyph("paste"), hint: "Ctrl+V", disabled: !service })
       items.push({ key: "copypath", label: "Copy path", glyph: Icons.actionGlyph("copy") })
       if (entry.isLink && !entry.isBroken && entry.linkTarget)
-        items.push({ key: "reveallink", label: "Go to Symlink Location", glyph: Icons.actionGlyph("open") })
+        items.push({ key: "reveallink", label: "Go to link target", glyph: Icons.actionGlyph("open") })
       separator()
       var trashed = Model.allInTrash([entry.path], trashRoot())
       if (trashed && Model.trashItemNames([entry.path], trashRoot()).length > 0)
@@ -1293,10 +1550,13 @@ Item {
       items.push({ key: "rename", label: "Rename", glyph: Icons.actionGlyph("rename"), hint: "F2" })
       if (archiveTargets(entry).length > 0)
         items.push({ key: "extract", label: "Extract here", glyph: Icons.actionGlyph("extract") })
-      if (transcodeTargets(entry).length > 0)
-        items.push({ key: "transcode", label: "Transcode\u2026", glyph: Icons.actionGlyph("extract") })
       if (compressTargets(entry).length > 0)
         items.push({ key: "compress", label: "Compress\u2026", glyph: Icons.actionGlyph("extract") })
+      if (transcodeTargets(entry).length > 0)
+        items.push({ key: "transcode", label: "Transcode\u2026", glyph: Icons.actionGlyph("transcode") })
+      if (!inTrash && !p.virtualView && (entry.isDir || (!entry.isBroken && (Number(entry.size) || 0) > 0)))
+        items.push({ key: "duplicates", label: entry.isDir ? "Find duplicates in this folder" : "Find duplicates\u2026",
+          glyph: Icons.actionGlyph("copy") })
       if (entry.isDir) {
         items.push({
           key: "bookmark",
@@ -1312,7 +1572,7 @@ Item {
       if (trashed)
         items.push({ key: "delete", label: "Delete permanently", glyph: Icons.actionGlyph("delete"), hint: "Delete" })
       else if (shiftHeld || allGvfs([entry.path]))
-        items.push({ key: "delete", label: "Delete permanently", glyph: Icons.actionGlyph("delete"), hint: "Delete" })
+        items.push({ key: "delete", label: "Delete permanently", glyph: Icons.actionGlyph("delete"), hint: shiftHeld ? "Shift+Delete" : "Delete" })
       else
         items.push({ key: "trash", label: "Move to trash", glyph: Icons.actionGlyph("trash"), hint: "Delete" })
       items.push({ key: "properties", label: "Properties", glyph: Icons.actionGlyph("properties"), hint: "Ctrl+I" })
@@ -1332,6 +1592,8 @@ Item {
         glyph: Icons.placeGlyph("pinned")
       })
       items.push({ key: "copypath", label: "Copy path", glyph: Icons.actionGlyph("copy") })
+      if (!p.virtualView && !paneInTrash(p))
+        items.push({ key: "duplicates", label: "Find duplicates here", glyph: Icons.actionGlyph("copy") })
       items.push({ key: "refresh", label: "Refresh", glyph: Icons.actionGlyph("refresh"), hint: "F5" })
       if (paneInTrash(p)) {
         separator()
@@ -1489,7 +1751,7 @@ Item {
     service.mountDrive(device, function (m) {
       if (m.path) root.activePane().navigate(String(m.path))
     }, function (m) {
-      root.driveNotice("Could not mount " + device, m)
+      root.driveNotice(m && m.code === "ETIMEDOUT" ? device : "Could not mount " + device, m)
     })
   }
   function askUnlock(row) {
@@ -1539,6 +1801,7 @@ Item {
     if (p && (p.path === mount || p.path.indexOf(mount + "/") === 0)) p.navigate(home)
     var failed = function (m) {
       if (m && m.code === "ELOCK") root.driveNotice("Unmounted " + mount + ", but could not lock it", m)
+      else if (m && m.code === "ETIMEDOUT") root.driveNotice(mount, m)
       else root.driveNotice((powerOff === true ? "Could not eject " : "Could not unmount ") + mount, m)
     }
     if (powerOff === true) service.ejectDrive(row.device, null, failed)
@@ -1585,7 +1848,6 @@ Item {
       runZoom(key.substring(5))
       return
     }
-    if (key === "linkoder") { linkoder.launch(linkoder.cursor, shiftHeld); return }
     if (key.indexOf("place:") === 0) {
       var row = menuEntry
       menuOpen = false
@@ -1604,23 +1866,12 @@ Item {
     else if (key.indexOf("view:") === 0) setView(key.substring(5))
     else if (key === "preview") showPreview(entry)
     else if (key === "open") {
-      var ot = entry ? openWithTargets(entry) : null
-      if (ot && ot.length > 1) openEntries(ot)
+      var several = selectionTargets(entry)
+      if (several.length > 1 && !picking) openSeveral(several)
       else p.openEntry(entry)
     }
-    else if (key === "openwith") {
-      var owt = entry ? openWithTargets(entry) : [entry]
-      showDialog("openwith", "Open " + (owt.length > 1 ? Model.formatCount(owt.length, "item", "items") : (entry ? entry.name : "")) + " with", "", entry)
-    }
-    else if (key === "editor") {
-      var et = entry ? openWithTargets(entry) : null
-      if (et && et.length > 1 && !et[0].isDir) {
-        var epaths = []
-        for (var i = 0; i < et.length; i++) epaths.push(et[i].path)
-        service.openEditorFiles(epaths)
-      } else service.openEditor(entry ? entry.path : p.path)
-      afterLaunch()
-    }
+    else if (key === "openwith") showDialog("openwith", "Open " + openWithLabel(entry) + " with", "", entry)
+    else if (key === "editor") requestEditor(entry ? selectionTargets(entry) : [{ path: p.path, name: Model.basename(p.path), isDir: true }])
     else if (key === "opentab") newTab(activeSide, entry.path)
     else if (key === "copy") doCopy()
     else if (key === "cut") doCut()
@@ -1633,8 +1884,10 @@ Item {
     else if (key === "copypath") service.copyToClipboardText(entry ? entry.path : p.path)
     else if (key === "reveallink") revealSymlink(entry)
     else if (key === "extract") extractArchives(archiveTargets(entry))
-    else if (key === "transcode") launchTranscode(entry)
     else if (key === "compress") askCompress(entry)
+    else if (key === "transcode") launchTranscode(entry)
+    else if (key === "edittext") editText(entry)
+    else if (key === "duplicates") findDuplicates(entry)
     else if (key === "properties") showProperties(entry)
     else if (key === "newfolder") showDialog("newfolder", "New folder", "untitled folder", null)
     else if (key === "newfile") showDialog("newfile", "New file", "untitled", null)
@@ -1658,9 +1911,6 @@ Item {
   }
   property bool previewOpen: false
   property var previewEntry: null
-  property real previewZoom: 1
-  property real previewPanX: 0
-  property real previewPanY: 0
   property string previewText: ""
   property bool previewBinary: false
   property bool previewTruncated: false
@@ -1730,6 +1980,56 @@ Item {
     keyCatcher.forceActiveFocus()
   }
 
+  property real previewZoom: 1
+  property real previewPanX: 0
+  property real previewPanY: 0
+  readonly property real previewZoomMax: 8
+
+  function resetPreviewZoom() {
+    previewZoom = 1
+    previewPanX = 0
+    previewPanY = 0
+  }
+
+  readonly property int previewSide: Model.previewSide(textSetting("previewSize", "auto"),
+    Math.max(previewBody.width, previewBody.height) * Screen.devicePixelRatio)
+  readonly property bool previewImageReady: previewImage.status === Image.Ready
+    || (previewBase.active && previewBase.status === Image.Ready)
+  readonly property bool previewImageFailed: fullResPreview ? previewImage.status === Image.Error
+    : previewImage.failed && (!previewBase.active || previewBase.failed)
+
+  function previewPaintedSize(zoom) {
+    var shown = previewImage.status === Image.Ready ? previewImage : previewBase
+    var w = shown.implicitWidth
+    var h = shown.implicitHeight
+    if (w <= 0 || h <= 0 || previewBody.width <= 0 || previewBody.height <= 0) return { w: 0, h: 0 }
+    var fit = Math.min(previewBody.width / w, previewBody.height / h)
+    return { w: w * fit * zoom, h: h * fit * zoom }
+  }
+
+  function panPreview(x, y) {
+    var size = previewPaintedSize(previewZoom)
+    var maxX = Math.max(0, (size.w - previewBody.width) / 2)
+    var maxY = Math.max(0, (size.h - previewBody.height) / 2)
+    previewPanX = Math.max(-maxX, Math.min(maxX, x))
+    previewPanY = Math.max(-maxY, Math.min(maxY, y))
+  }
+
+  function zoomPreviewAt(factor, px, py) {
+    var old = previewZoom
+    var next = Math.max(1, Math.min(previewZoomMax, old * factor))
+    if (next === old) return
+    if (next === 1) {
+      resetPreviewZoom()
+      return
+    }
+    var keep = 1 - next / old
+    var dx = px - (previewBody.width / 2 + previewPanX)
+    var dy = py - (previewBody.height / 2 + previewPanY)
+    previewZoom = next
+    panPreview(previewPanX + dx * keep, previewPanY + dy * keep)
+  }
+
   function stepPreview(delta) {
     var p = activePane()
     p.moveCursor(delta, false)
@@ -1753,6 +2053,17 @@ Item {
     var p = activePane()
     if (event.key === Qt.Key_Escape || event.key === Qt.Key_Space) { closePreview(); return true }
     if (previewKind === "audio" && handleAudioKey(event)) return true
+    if (previewKind === "image") {
+      if (event.key === Qt.Key_Plus || event.key === Qt.Key_Equal) {
+        zoomPreviewAt(1.25, previewBody.width / 2, previewBody.height / 2)
+        return true
+      }
+      if (event.key === Qt.Key_Minus) {
+        zoomPreviewAt(0.8, previewBody.width / 2, previewBody.height / 2)
+        return true
+      }
+      if (event.key === Qt.Key_0) { resetPreviewZoom(); return true }
+    }
     if (event.key === Qt.Key_Right) { stepPreview(1); return true }
     if (event.key === Qt.Key_Left) { stepPreview(-1); return true }
     if (event.key === Qt.Key_Down) { stepPreview(p.columnsPerRow()); return true }
@@ -1776,6 +2087,7 @@ Item {
   }
 
   property var propsInfo: null
+  property int propsGeneration: 0
   property real propsBytes: 0
   property int propsFiles: 0
   property int propsDirs: 0
@@ -1784,9 +2096,12 @@ Item {
   property var propsIdentity: null
   property string propsOpenerMime: ""
   property string propsOpenerHandler: ""
+  property int propsOpenerGeneration: 0
   function refreshOpener(path) {
+    var generation = ++propsOpenerGeneration
     service.openerFor(path, function (m) {
-      if (root.dialogMode !== "properties") return
+      if (generation !== root.propsOpenerGeneration || root.dialogMode !== "properties" || !root.dialogPayload
+          || root.dialogPayload.path !== path) return
       root.propsOpenerMime = String(m.mime || "")
       root.propsOpenerHandler = String(m.handler || "")
     })
@@ -1799,18 +2114,22 @@ Item {
       root.statusText = "Could not change the default application"
     })
   }
-  function refreshPropsInfo(path) {
-    var target = root.dialogPayload
+  readonly property bool propsApplying: dialogMode === "properties" && propsPanel.busy
+  function refreshPropsInfo(path, settled) {
+    var generation = ++propsGeneration
     service.statPaths([path], function (items) {
       var item = items && items.length > 0 ? items[0] : null
-      if (!item) return
-      if (root.dialogMode !== "properties" || root.dialogPayload !== target) {
+      if (item && (generation !== root.propsGeneration || root.dialogMode !== "properties" || !root.dialogPayload
+          || root.dialogPayload.path !== path)) {
         if (item.pin) service.unpin(item.pin)
-        return
+      } else if (item) {
+        root.releasePropsPin()
+        root.propsInfo = item
       }
-      root.releasePropsPin()
-      root.propsInfo = item
-    }, true)
+      if (settled) settled()
+    }, true, function () {
+      if (settled) settled()
+    })
   }
   function releasePropsPin() {
     if (!propsInfo || !propsInfo.pin) return
@@ -1822,7 +2141,7 @@ Item {
     propsDuId = 0
   }
   function showProperties(entry) {
-    if (!entry || !pickAllows("properties")) return
+    if (!entry || !pickAllows("properties") || propsApplying) return
     stopUsageScan()
     releasePropsPin()
     propsInfo = null
@@ -1952,8 +2271,21 @@ Item {
     items.push({ key: "captions", label: "Grid captions\u2026", glyph: Icons.actionGlyph("properties") })
     return items
   }
+  FontMetrics { id: menuLabelMetrics; font.family: Style.font.family; font.pixelSize: Style.font.bodySmall }
+  FontMetrics { id: menuHintMetrics; font.family: Style.font.family; font.pixelSize: Style.font.caption }
+
   function menuWidth() {
-    return Style.space(230)
+    var widest = 0
+    for (var i = 0; i < menuActions.length; i++) {
+      var a = menuActions[i]
+      if (!a || !a.label || a.kind === "zoom") continue
+      var w = a.kind === "header" ? menuHintMetrics.advanceWidth(a.label)
+        : menuLabelMetrics.advanceWidth(a.label) + Style.space(24) + (a.hint ? menuHintMetrics.advanceWidth(a.hint) + Style.space(24) : 0)
+      widest = Math.max(widest, w)
+    }
+    var least = Style.space(230)
+    var room = Math.max(least, keyCatcher.width - Style.space(16))
+    return Math.min(room, Math.max(least, Math.ceil(widest) + Style.space(32)))
   }
 
   function openToolbarMenu(kind, anchor) {
@@ -2011,10 +2343,16 @@ Item {
     statusText = isBookmarked(target) ? "Bookmarked" : "Bookmark removed"
   }
 
+  function partNote(outcome, verb) {
+    if (!outcome || !outcome.left) return ""
+    return ". " + outcome.left + " of " + outcome.total + " could not be " + verb
+      + (outcome.message ? ": " + String(outcome.message) : "")
+  }
+
   function doUndo() {
     if (!service || !pickAllows("undo")) return
-    service.undo(function (entry) {
-      root.statusText = "Undone: " + String(entry.label || "")
+    service.undo(function (entry, outcome) {
+      root.statusText = "Undone: " + String(entry.label || "") + root.partNote(outcome, "undone")
       root.refreshPanes()
     }, function (m) {
       root.statusText = String(m.message || "Nothing to undo")
@@ -2023,8 +2361,8 @@ Item {
 
   function doRedo() {
     if (!service || !pickAllows("redo")) return
-    service.redo(function (entry) {
-      root.statusText = "Redone: " + String(entry.label || "")
+    service.redo(function (entry, outcome) {
+      root.statusText = "Redone: " + String(entry.label || "") + root.partNote(outcome, "redone")
       root.refreshPanes()
     }, function (m) {
       root.statusText = String(m.message || "Nothing to redo")
@@ -2042,6 +2380,10 @@ Item {
     var p = activePane()
     var sel = p.selectedEntries
     if (sel.length <= 1 || picking) { p.activateCursor(); return }
+    openSeveral(sel)
+  }
+
+  function openSeveral(sel) {
     if (sel.length > openConfirmLimit) {
       confirmAction = "openmany"
       confirm.message = "Open " + Model.formatCount(sel.length, "item", "items") + "?"
@@ -2063,8 +2405,8 @@ Item {
       else files.push(sel[i].path)
     }
     for (var d = 0; d < dirs.length; d++) newTab(activeSide, dirs[d])
+    if (files.length > 0 && service) service.openExternallyFiles(files)
     extractArchives(archives)
-    if (files.length && service) service.openExternallyFiles(files)
     if (archives.length < sel.length) afterLaunch()
   }
 
@@ -2212,16 +2554,18 @@ Item {
     appCursor = Math.max(floor, Math.min(list.length - 1, appCursor + delta))
   }
 
+  function openWithLabel(entry) {
+    var targets = selectionTargets(entry)
+    if (targets.length > 1) return Model.formatCount(targets.length, "item", "items")
+    return entry ? entry.name : ""
+  }
+
   function runTypedCommand() {
     var entry = dialogPayload
     var typed = appFilter
     closeDialog()
     if (!entry || !service) return
-    var targets = openWithTargets(entry)
-    var tpaths = []
-    for (var i = 0; i < targets.length; i++) tpaths.push(targets[i].path)
-    lastLaunchMs = Date.now()
-    service.runCommandOnFiles(typed, tpaths)
+    service.runCommandOn(typed, targetPaths(selectionTargets(entry)))
     afterLaunch()
   }
 
@@ -2237,16 +2581,12 @@ Item {
 
   function launchApp(app) {
     if (!app) return
-    var command = Array.prototype.slice.call(app.command || [])
+    var command = service ? service.appCommand(app) : []
     var inTerminal = app.runInTerminal === true
     var entry = dialogPayload
     closeDialog()
     if (!entry || !service) return
-    var targets = openWithTargets(entry)
-    var tpaths = []
-    for (var i = 0; i < targets.length; i++) tpaths.push(targets[i].path)
-    lastLaunchMs = Date.now()
-    service.openWithFiles(command, tpaths, inTerminal)
+    service.openWith(command, targetPaths(selectionTargets(entry)), inTerminal)
     if (appAlways && app.id && !entry.isDir)
       service.setDefaultApp(entry.path, String(app.id), null, function (m) {
         root.statusText = "Could not set the default app: " + String((m && m.message) || "")
@@ -2255,7 +2595,16 @@ Item {
   }
 
   function handleKey(event) {
+    if (pickInputHeld) {
+      holdPickKey()
+      return true
+    }
     if (confirm.opened) return confirm.handleKey(event)
+    if (textEditor.open) {
+      textEditor.focusEditor()
+      return true
+    }
+    if (duplicates.open) return duplicates.handleKey(event)
     if (dialogMode === "conflict") {
       if (Date.now() - conflictShownMs < conflictKeyDelay) return true
       if (folderConflict) {
@@ -2272,9 +2621,9 @@ Item {
       return true
     }
     if (dialogMode !== "") return handleDialogKey(event)
-    if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) { cycleTab(event.key === Qt.Key_Backtab || (event.modifiers & Qt.ShiftModifier) ? -1 : 1); return true }
     if (previewOpen) return handlePreviewKey(event)
     if (menuOpen) return handleMenuKey(event)
+    if ((event.modifiers & Qt.ControlModifier) && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) { cycleTab(event.key === Qt.Key_Tab ? 1 : -1); return true }
     if (focusZone === "sidebar") return handleSidebarKey(event)
     return handlePaneKey(event)
   }
@@ -2288,6 +2637,11 @@ Item {
       if (event.key === Qt.Key_Down) { moveAppCursor(1); return true }
       if (event.key === Qt.Key_Up) { moveAppCursor(-1); return true }
       if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { chooseApp(); return true }
+    }
+    if (dialogMode === "editorpick") {
+      if (event.key === Qt.Key_Down) { moveEditorPick(1); return true }
+      if (event.key === Qt.Key_Up) { moveEditorPick(-1); return true }
+      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { submitEditorPick(); return true }
     }
     if (dialogMode === "settings" || dialogMode === "shortcuts" || dialogMode === "properties") {
       if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) { closeDialog(); return true }
@@ -2359,10 +2713,6 @@ Item {
     var shiftKey = (event.modifiers & Qt.ShiftModifier) !== 0
     var alt = (event.modifiers & Qt.AltModifier) !== 0
 
-    if (Date.now() - lastLaunchMs < launchKeyDelay
-        && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space))
-      return true
-
     if (event.key === Qt.Key_Escape) {
       if (p.searching || findMode) { exitFind(); return true }
       if (p.filter !== "" || pathBar.filterOpen) { pathBar.closeFilter(); return true }
@@ -2408,6 +2758,7 @@ Item {
     if (ctrl && event.key === Qt.Key_O) { openSelectedItems(); return true }
     if (ctrl && event.key === Qt.Key_T) { newTab(activeSide, null); return true }
     if (ctrl && event.key === Qt.Key_Period) { if (!p.virtualView && pickAllows("terminal")) service.openTerminal(p.path, function (m) { statusText = m }); return true }
+    if (ctrl && !shiftKey && !alt && event.key === Qt.Key_E) { editText(p.cursorEntry()); return true }
     if (ctrl && event.key === Qt.Key_W) { closeTab(activeSide, activeIndexFor(activeSide)); return true }
     if (ctrl && event.key === Qt.Key_Q) { requestClose(); return true }
     if (ctrl && event.key === Qt.Key_L) { pathBar.beginEdit(); return true }
@@ -2473,6 +2824,12 @@ Item {
       return true
     }
     return false
+  }
+  Timer {
+    id: pickHoldTimer
+    interval: root.pickKeyDelay
+    repeat: false
+    onTriggered: root.releasePickInput()
   }
   Timer {
     id: selectTimer
@@ -2544,7 +2901,7 @@ Item {
         id: toolbar
         width: parent.width
         height: Style.space(38)
-        color: Util.alpha(Color.foreground, 0.04)
+        color: Util.alpha(Commons.Color.foreground, 0.04)
 
         Row {
           id: navButtons
@@ -2849,12 +3206,12 @@ Item {
         width: parent.width
         height: Style.space(48)
         visible: root.picking
-        color: Util.alpha(Color.accent, 0.08)
+        color: Util.alpha(Commons.Color.accent, 0.08)
 
         Rectangle {
           width: parent.width
           height: Math.max(1, Style.space(1))
-          color: Util.alpha(Color.accent, 0.35)
+          color: Util.alpha(Commons.Color.accent, 0.35)
         }
 
         Row {
@@ -2872,7 +3229,7 @@ Item {
             anchors.verticalCenter: parent.verticalCenter
             width: Math.min(implicitWidth, pickLeft.width * (root.pickNeedsName ? 0.35 : 1))
             text: root.pickTitle()
-            color: Color.foreground
+            color: Commons.Color.foreground
             font.family: Style.font.family
             font.pixelSize: Style.font.body
             elide: Text.ElideRight
@@ -2922,6 +3279,8 @@ Item {
           Button {
             objectName: "pickAccept"
             anchors.verticalCenter: parent.verticalCenter
+            enabled: !root.pickInputHeld
+            opacity: enabled ? 1 : 0.4
             text: root.pickAcceptLabel()
             bordered: true
             selected: true
@@ -2934,7 +3293,7 @@ Item {
         id: statusBar
         width: parent.width
         height: Style.space(24)
-        color: Util.alpha(Color.foreground, 0.04)
+        color: Util.alpha(Commons.Color.foreground, 0.04)
 
         Row {
           anchors.fill: parent
@@ -2958,7 +3317,7 @@ Item {
               return Model.formatCount(p.rows.length, "item", "items")
                 + (p.truncated ? " (folder too large, showing the first " + p.total + ")" : "")
             }
-            color: Util.alpha(Color.foreground, 0.6)
+            color: Util.alpha(Commons.Color.foreground, 0.6)
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
           }
@@ -2967,7 +3326,7 @@ Item {
             textFormat: Text.PlainText
             anchors.verticalCenter: parent.verticalCenter
             text: root.statusText
-            color: Util.alpha(Color.foreground, 0.45)
+            color: Util.alpha(Commons.Color.foreground, 0.45)
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
             elide: Text.ElideRight
@@ -2984,8 +3343,8 @@ Item {
           width: chipRow.implicitWidth + Style.space(14)
           height: Style.space(18)
           radius: Style.cornerRadius
-          color: root.transfersOpen ? Util.alpha(Color.accent, 0.2)
-            : (chipHover.hovered ? Util.alpha(Color.foreground, 0.1) : "transparent")
+          color: root.transfersOpen ? Util.alpha(Commons.Color.accent, 0.2)
+            : (chipHover.hovered ? Util.alpha(Commons.Color.foreground, 0.1) : "transparent")
 
           HoverHandler { id: chipHover }
 
@@ -3003,7 +3362,7 @@ Item {
               textFormat: Text.PlainText
               anchors.verticalCenter: parent.verticalCenter
               text: Icons.actionGlyph(root.runningTransfers > 0 ? "copy" : "check")
-              color: root.runningTransfers > 0 ? Color.accent : Util.alpha(Color.foreground, 0.55)
+              color: root.runningTransfers > 0 ? Commons.Color.accent : Util.alpha(Commons.Color.foreground, 0.55)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
             }
@@ -3014,13 +3373,13 @@ Item {
               width: Style.space(48)
               height: Style.space(4)
               radius: height / 2
-              color: Util.alpha(Color.foreground, 0.15)
+              color: Util.alpha(Commons.Color.foreground, 0.15)
 
               Rectangle {
                 width: parent.width * (root.service ? root.service.transferFraction : 0)
                 height: parent.height
                 radius: parent.radius
-                color: Color.accent
+                color: Commons.Color.accent
               }
             }
 
@@ -3030,7 +3389,7 @@ Item {
               text: root.runningTransfers > 0
                 ? Model.formatCount(root.runningTransfers, "transfer", "transfers")
                 : Model.formatCount(root.transferCount, "transfer done", "transfers done")
-              color: Util.alpha(Color.foreground, 0.6)
+              color: Util.alpha(Commons.Color.foreground, 0.6)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
             }
@@ -3039,7 +3398,7 @@ Item {
               textFormat: Text.PlainText
               anchors.verticalCenter: parent.verticalCenter
               text: Icons.actionGlyph(root.transfersOpen ? "chevronDown" : "chevronUp")
-              color: Util.alpha(Color.foreground, 0.45)
+              color: Util.alpha(Commons.Color.foreground, 0.45)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
             }
@@ -3054,7 +3413,7 @@ Item {
           anchors.verticalCenter: parent.verticalCenter
           visible: text !== ""
           text: root.service ? (root.service.bookmarksError || root.service.helperError || "") : ""
-          color: Color.urgent
+          color: Commons.Color.urgent
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           elide: Text.ElideRight
@@ -3089,14 +3448,15 @@ Item {
 
     Rectangle {
       id: contextMenu
+      objectName: "contextMenu"
       visible: root.menuOpen
       x: Math.max(0, Math.min(root.menuX, keyCatcher.width - width - Style.space(8)))
       y: Math.max(0, Math.min(root.menuY, keyCatcher.height - height - Style.space(8)))
       width: root.menuWidth()
       height: menuColumn.implicitHeight + Style.space(8)
-      color: Color.menu.background
+      color: Commons.Color.menu.background
       border.width: Math.max(1, Style.space(1))
-      border.color: Color.menu.border
+      border.color: Commons.Color.menu.border
       radius: Style.cornerRadius
 
       Column {
@@ -3127,7 +3487,7 @@ Item {
               width: parent.width - Style.space(8)
               height: 1
               visible: modelData.label === "" && !menuRow.isToolRow
-              color: Util.alpha(Color.menu.text, 0.15)
+              color: Util.alpha(Commons.Color.menu.text, 0.15)
             }
 
             Text {
@@ -3138,7 +3498,7 @@ Item {
               anchors.bottomMargin: Style.space(2)
               visible: menuRow.isHeader
               text: modelData.label
-              color: Util.alpha(Color.menu.text, 0.5)
+              color: Util.alpha(Commons.Color.menu.text, 0.5)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
             }
@@ -3147,7 +3507,7 @@ Item {
               anchors.fill: parent
               visible: modelData.label !== "" && !menuRow.isHeader
               radius: Style.cornerRadius
-              color: menuRow.highlighted ? Color.menu.selectedBackground : "transparent"
+              color: menuRow.highlighted ? Commons.Color.menu.selectedBackground : "transparent"
 
               HoverHandler { id: itemHover }
 
@@ -3163,7 +3523,7 @@ Item {
                   width: Style.space(16)
                   horizontalAlignment: Text.AlignHCenter
                   text: menuRow.isZoom ? Icons.actionGlyph("search") : (modelData.glyph || "")
-                  color: Util.alpha(Color.menu.text, modelData.disabled ? 0.3 : 0.7)
+                  color: Util.alpha(Commons.Color.menu.text, modelData.disabled ? 0.3 : 0.7)
                   font.family: Style.font.family
                   font.pixelSize: Style.font.iconSmall
                 }
@@ -3173,8 +3533,8 @@ Item {
                   anchors.verticalCenter: parent.verticalCenter
                   text: modelData.label
                   color: modelData.disabled
-                    ? Util.alpha(Color.menu.text, 0.35)
-                    : (menuRow.highlighted ? Color.menu.selectedText : Color.menu.text)
+                    ? Util.alpha(Commons.Color.menu.text, 0.35)
+                    : (menuRow.highlighted ? Commons.Color.menu.selectedText : Commons.Color.menu.text)
                   font.family: Style.font.family
                   font.pixelSize: Style.font.bodySmall
                 }
@@ -3187,7 +3547,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: !menuRow.isZoom && !!modelData.hint
                 text: modelData.hint || ""
-                color: Util.alpha(menuRow.highlighted ? Color.menu.selectedText : Color.menu.text, 0.45)
+                color: Util.alpha(menuRow.highlighted ? Commons.Color.menu.selectedText : Commons.Color.menu.text, 0.45)
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
               }
@@ -3220,7 +3580,7 @@ Item {
                     width: Style.space(modelData.wide ? 44 : 22)
                     height: Style.space(20)
                     radius: Style.cornerRadius
-                    color: zoomHover.hovered && !atLimit ? Util.alpha(Color.menu.text, 0.12) : "transparent"
+                    color: zoomHover.hovered && !atLimit ? Util.alpha(Commons.Color.menu.text, 0.12) : "transparent"
 
                     HoverHandler { id: zoomHover }
 
@@ -3228,7 +3588,7 @@ Item {
                       textFormat: Text.PlainText
                       anchors.centerIn: parent
                       text: modelData.wide ? Math.round(root.viewScale * 100) + "%" : modelData.text
-                      color: Util.alpha(menuRow.highlighted ? Color.menu.selectedText : Color.menu.text,
+                      color: Util.alpha(menuRow.highlighted ? Commons.Color.menu.selectedText : Commons.Color.menu.text,
                         parent.atLimit ? 0.3 : 1)
                       font.family: Style.font.family
                       font.pixelSize: modelData.wide ? Style.font.caption : Style.font.bodySmall
@@ -3266,7 +3626,7 @@ Item {
                     textFormat: Text.PlainText
                     visible: !modelData.first
                     text: "   |   "
-                    color: Util.alpha(Color.menu.text, 0.4)
+                    color: Util.alpha(Commons.Color.menu.text, 0.4)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     anchors.verticalCenter: parent.verticalCenter
@@ -3277,7 +3637,7 @@ Item {
                     color: toolItemHover.hovered || (root.menuCursor === menuRow.index
                       && (root.toolChoice === index
                         || (root.toolChoice < 0 && root.toolAllowed(menuRow.modelData, index))))
-                      ? Color.menu.selectedText : Color.menu.text
+                      ? Commons.Color.menu.selectedText : Commons.Color.menu.text
                     opacity: modelData.disabled ? 0.35 : 1
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
@@ -3306,7 +3666,7 @@ Item {
       objectName: "previewScrim"
       anchors.fill: parent
       visible: root.previewOpen
-      color: Util.alpha(Color.background, 0.7)
+      color: Util.alpha(Commons.Color.background, 0.7)
 
       MouseArea {
         anchors.fill: parent
@@ -3319,54 +3679,12 @@ Item {
         anchors.centerIn: parent
         width: Math.max(Style.space(240), parent.width - Style.space(60))
         height: Math.max(Style.space(200), parent.height - Style.space(60))
-        color: Color.popups.background
+        color: Commons.Color.popups.background
         border.width: Math.max(1, Style.space(1))
-        border.color: Color.popups.border
+        border.color: Commons.Color.popups.border
         radius: Style.cornerRadius
 
-        MouseArea {
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: pressed ? Qt.SizeAllCursor : Qt.ArrowCursor
-          property real dragStartX: 0
-          property real dragStartY: 0
-          onPressed: function (mouse) {
-            if (mouse.button !== Qt.LeftButton || !previewFullImage.visible) return
-            dragStartX = mouse.x
-            dragStartY = mouse.y
-          }
-          onPositionChanged: function (mouse) {
-            if (!pressed || !previewFullImage.visible) return
-            root.previewPanX += mouse.x - dragStartX
-            root.previewPanY += mouse.y - dragStartY
-            dragStartX = mouse.x
-            dragStartY = mouse.y
-          }
-          onWheel: function (wheel) {
-            if (!previewFullImage.visible) return
-            var nz = root.previewZoom * (wheel.angleDelta.y > 0 ? 1.25 : 0.8)
-            nz = Math.max(1, Math.min(8, nz))
-            if (nz === root.previewZoom) return
-            var nx, ny
-            if (nz <= 1.0001) {
-              nz = 1
-              nx = 0
-              ny = 0
-            } else {
-              nx = wheel.x - previewBody.x - (wheel.x - previewBody.x - root.previewPanX) * (nz / root.previewZoom)
-              ny = wheel.y - previewBody.y - (wheel.y - previewBody.y - root.previewPanY) * (nz / root.previewZoom)
-            }
-            root.previewZoom = nz
-            root.previewPanX = nx
-            root.previewPanY = ny
-          }
-          onDoubleClicked: function () {
-            if (!previewFullImage.visible) return
-            root.previewZoom = 1
-            root.previewPanX = 0
-            root.previewPanY = 0
-          }
-        }
+        MouseArea { anchors.fill: parent }
 
         Item {
           id: previewHeader
@@ -3387,7 +3705,7 @@ Item {
               textFormat: Text.PlainText
               width: parent.width
               text: root.previewEntry ? root.previewEntry.name : ""
-              color: Color.popups.text
+              color: Commons.Color.popups.text
               font.family: Style.font.family
               font.pixelSize: Style.font.subtitle
               elide: Text.ElideMiddle
@@ -3397,7 +3715,7 @@ Item {
               textFormat: Text.PlainText
               width: parent.width
               text: root.previewDetails()
-              color: Util.alpha(Color.popups.text, 0.55)
+              color: Util.alpha(Commons.Color.popups.text, 0.55)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               elide: Text.ElideRight
@@ -3438,32 +3756,67 @@ Item {
           clip: true
 
           ThumbImage {
-            id: previewImage
-            objectName: "previewImage"
-            anchors.fill: parent
+            id: previewBase
+            objectName: "previewBase"
+            width: previewBody.width * root.previewZoom
+            height: previewBody.height * root.previewZoom
+            x: (previewBody.width - width) / 2 + root.previewPanX
+            y: (previewBody.height - height) / 2 + root.previewPanY
             service: root.service
-            active: root.previewOpen && root.previewKind === "image" && !root.fullResPreview
+            active: root.previewOpen && root.previewKind === "image" && !root.fullResPreview && root.previewSide > 1024
             entry: active ? root.previewEntry : null
             generated: active && root.previewThumbable()
             requestSize: 1024
-            sourceSize.width: Math.max(1, previewBody.width * 2)
-            sourceSize.height: Math.max(1, previewBody.height * 2)
+            sourceSize.width: requestSize
+            sourceSize.height: requestSize
+            visible: String(source) !== "" && status === Image.Ready && previewImage.status !== Image.Ready
           }
 
-          Image {
-            id: previewFullImage
-            objectName: "previewFullImage"
+          ThumbImage {
+            id: previewImage
+            objectName: "previewImage"
+            width: previewBody.width * root.previewZoom
+            height: previewBody.height * root.previewZoom
+            x: (previewBody.width - width) / 2 + root.previewPanX
+            y: (previewBody.height - height) / 2 + root.previewPanY
+            service: root.service
+            active: root.previewOpen && root.previewKind === "image"
+            entry: active ? root.previewEntry : null
+            generated: active && !root.fullResPreview && root.previewThumbable()
+            source: !active || !entry ? "" : root.fullResPreview ? Util.fileUrl(String(entry.path))
+              : cachedPath ? Util.fileUrl(cachedPath) : ""
+            requestSize: root.fullResPreview ? -1 : root.previewSide
+            sourceSize.width: requestSize
+            sourceSize.height: requestSize
+            cache: !root.fullResPreview && requestSize <= 1024
+            mipmap: !root.fullResPreview
+          }
+
+          MouseArea {
+            id: previewZoomArea
+            objectName: "previewZoomArea"
             anchors.fill: parent
-            visible: root.previewOpen && root.previewKind === "image" && root.fullResPreview && root.previewEntry !== null
-            source: visible ? Util.fileUrl(String(root.previewEntry.path)) : ""
-            fillMode: Image.PreserveAspectFit
-            asynchronous: true
-            cache: false
-            smooth: true
-            transform: [
-              Scale { xScale: root.previewZoom; yScale: root.previewZoom },
-              Translate { x: root.previewPanX; y: root.previewPanY }
-            ]
+            enabled: root.previewOpen && root.previewKind === "image" && root.previewImageReady
+            acceptedButtons: Qt.LeftButton
+            cursorShape: root.previewZoom > 1 ? (pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor) : Qt.ArrowCursor
+            property real startX: 0
+            property real startY: 0
+            property real startPanX: 0
+            property real startPanY: 0
+            onPressed: function (mouse) {
+              startX = mouse.x
+              startY = mouse.y
+              startPanX = root.previewPanX
+              startPanY = root.previewPanY
+            }
+            onPositionChanged: function (mouse) {
+              if (pressed && root.previewZoom > 1) root.panPreview(startPanX + mouse.x - startX, startPanY + mouse.y - startY)
+            }
+            onDoubleClicked: root.resetPreviewZoom()
+            onWheel: function (wheel) {
+              var steps = wheel.angleDelta.y / 120
+              if (steps !== 0) root.zoomPreviewAt(Math.pow(1.25, steps), wheel.x, wheel.y)
+            }
           }
 
           Flickable {
@@ -3485,8 +3838,8 @@ Item {
               selectByMouse: true
               textFormat: TextEdit.PlainText
               text: root.previewText
-              color: Color.popups.text
-              selectionColor: Util.alpha(Color.accent, 0.35)
+              color: Commons.Color.popups.text
+              selectionColor: Util.alpha(Commons.Color.accent, 0.35)
               font.family: Style.font.family
               font.pixelSize: Style.font.bodySmall
             }
@@ -3496,7 +3849,7 @@ Item {
               y: previewTextItem.implicitHeight + Style.space(8)
               visible: root.previewTruncated
               text: "Showing the first 256 KB"
-              color: Util.alpha(Color.popups.text, 0.5)
+              color: Util.alpha(Commons.Color.popups.text, 0.5)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
             }
@@ -3527,14 +3880,14 @@ Item {
             spacing: Style.space(10)
             visible: root.previewKind === "folder" || root.previewKind === "none" || root.previewKind === "remoteaudio"
               || (root.previewKind === "text" && (root.previewBinary || root.previewLoading))
-              || (root.previewKind === "image" && (root.fullResPreview ? previewFullImage.status !== Image.Ready : previewImage.status !== Image.Ready))
+              || (root.previewKind === "image" && !root.previewImageReady)
               || (root.previewKind === "audio" && audioPreview.status === Loader.Error)
 
             Text {
               textFormat: Text.PlainText
               anchors.horizontalCenter: parent.horizontalCenter
               text: Icons.glyphFor(root.previewEntry)
-              color: root.previewEntry && root.previewEntry.isDir ? Color.accent : Util.alpha(Color.popups.text, 0.7)
+              color: root.previewEntry && root.previewEntry.isDir ? Commons.Color.accent : Util.alpha(Commons.Color.popups.text, 0.7)
               font.family: Style.font.family
               font.pixelSize: Style.font.displayLarge * 3
             }
@@ -3543,14 +3896,14 @@ Item {
               textFormat: Text.PlainText
               anchors.horizontalCenter: parent.horizontalCenter
               text: root.previewLoading ? "Reading"
-                : (root.previewKind === "image" && root.fullResPreview && previewFullImage.status !== Image.Ready ? "Loading"
-                : (root.previewKind === "image" && !previewImage.failed && root.previewThumbable() ? "Making a preview"
+                : root.previewKind === "image" && root.fullResPreview ? (root.previewImageFailed ? "Could not open this image" : "Reading")
+                : (root.previewKind === "image" && !root.previewImageFailed && root.previewThumbable() ? "Making a preview"
                 : (root.previewKind === "image" ? "No preview for this image. Turn on Previews and thumbnails, or install a thumbnailer for it"
                 : (root.previewKind === "folder" ? "Folder. Press Enter to open it."
                   : (root.previewKind === "remoteaudio" ? "Audio preview is off for network folders. Press Enter to open it."
                   : (root.previewKind === "audio" ? "Playing audio here needs the qt6-multimedia package"
-                    : "No preview for this kind of file"))))))
-              color: Util.alpha(Color.popups.text, 0.55)
+                    : "No preview for this kind of file")))))
+              color: Util.alpha(Commons.Color.popups.text, 0.55)
               font.family: Style.font.family
               font.pixelSize: Style.font.body
             }
@@ -3559,11 +3912,37 @@ Item {
       }
     }
 
+    TextEditorView {
+      id: textEditor
+      service: root.service
+      home: root.home
+      onClosed: keyCatcher.forceActiveFocus()
+      onSavedFile: function (saved) {
+        var p = root.activePane()
+        if (p && p.path === Model.dirname(saved)) p.refresh()
+      }
+    }
+
+    DuplicatesView {
+      id: duplicates
+      service: root.service
+      home: root.home
+      thumbnails: root.boolSetting("thumbnails", true) && !root.picking
+      onClosed: keyCatcher.forceActiveFocus()
+      onOpenPath: function (path) {
+        if (root.service) root.service.openExternally(path)
+      }
+      onReveal: function (path) {
+        duplicates.close()
+        root.revealFile(path)
+      }
+    }
+
     Rectangle {
       id: dialogScrim
       anchors.fill: parent
       visible: root.dialogMode !== ""
-      color: Util.alpha(Color.background, 0.6)
+      color: Util.alpha(Commons.Color.background, 0.6)
 
       MouseArea {
         anchors.fill: parent
@@ -3577,13 +3956,13 @@ Item {
         objectName: "dialogCard"
         anchors.centerIn: parent
         width: Math.min(root.width - Style.space(24), root.dialogMode === "settings" ? Style.space(780)
-          : (root.dialogMode === "shortcuts" ? Style.space(470)
+          : (root.dialogMode === "shortcuts" ? Style.space(600)
           : (root.dialogMode === "properties" ? Style.space(460)
           : (root.dialogMode === "openwith" ? Style.space(540) : Style.space(360)))))
         height: dialogColumn.implicitHeight + Style.space(28)
-        color: Color.popups.background
+        color: Commons.Color.popups.background
         border.width: Math.max(1, Style.space(1))
-        border.color: Color.popups.border
+        border.color: Commons.Color.popups.border
         radius: Style.cornerRadius
 
         MouseArea { anchors.fill: parent }
@@ -3604,7 +3983,7 @@ Item {
             width: parent.width
             elide: Text.ElideMiddle
             text: root.dialogTitle
-            color: Color.popups.text
+            color: Commons.Color.popups.text
             font.family: Style.font.family
             font.pixelSize: Style.font.subtitle
           }
@@ -3638,7 +4017,7 @@ Item {
             width: parent.width
             visible: root.dialogMode === "newlink"
             text: "Type the absolute path to link to. A relative path is accepted too: it resolves to an absolute link against this folder."
-            color: Util.alpha(Color.popups.text, 0.55)
+            color: Util.alpha(Commons.Color.popups.text, 0.55)
             font.family: Style.font.family
             font.pixelSize: Style.font.caption
             wrapMode: Text.Wrap
@@ -3659,12 +4038,13 @@ Item {
             onChanged: function (v) { root.compressFormat = v }
           }
 
+
           Text {
             textFormat: Text.PlainText
             width: parent.width
             visible: root.dialogError !== ""
             text: root.dialogError
-            color: Color.urgent
+            color: Commons.Color.urgent
             font.family: Style.font.family
             font.pixelSize: Style.font.bodySmall
             wrapMode: Text.Wrap
@@ -3672,6 +4052,7 @@ Item {
 
           EditField {
             id: appField
+            objectName: "appField"
             width: parent.width
             visible: root.dialogMode === "openwith"
             placeholderText: "Search applications or type a command"
@@ -3688,7 +4069,7 @@ Item {
             height: Style.space(30)
             visible: root.canRunTyped
             color: (runHover.hovered || root.appCursor < 0)
-              ? Util.alpha(Color.foreground, 0.08) : "transparent"
+              ? Util.alpha(Commons.Color.foreground, 0.08) : "transparent"
             radius: Style.cornerRadius
 
             HoverHandler { id: runHover }
@@ -3701,7 +4082,7 @@ Item {
               anchors.leftMargin: Style.space(8)
               anchors.rightMargin: Style.space(8)
               text: "Run " + root.appFilter
-              color: Color.popups.text
+              color: Commons.Color.popups.text
               font.family: Style.font.family
               font.pixelSize: Style.font.bodySmall
               elide: Text.ElideRight
@@ -3735,7 +4116,7 @@ Item {
               height: Style.space(26)
               required property int index
               color: (appHover.hovered || root.appCursor === index)
-                ? Util.alpha(Color.foreground, 0.08) : "transparent"
+                ? Util.alpha(Commons.Color.foreground, 0.08) : "transparent"
               radius: Style.cornerRadius
 
               HoverHandler { id: appHover }
@@ -3763,7 +4144,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.leftMargin: Style.space(8)
                 text: modelData.name
-                color: Color.popups.text
+                color: Commons.Color.popups.text
                 font.family: Style.font.family
                 font.pixelSize: Style.font.bodySmall
                 elide: Text.ElideRight
@@ -3802,6 +4183,7 @@ Item {
 
             Column {
               id: shortcutColumn
+              objectName: "shortcutColumn"
               width: parent.width
               spacing: Style.space(2)
 
@@ -3811,7 +4193,8 @@ Item {
                 delegate: Item {
                   required property var modelData
                   width: shortcutColumn.width
-                  height: modelData.section ? Style.space(26) : Style.space(20)
+                  height: modelData.section ? Style.space(26)
+                    : Math.max(Style.space(20), shortcutKeys.implicitHeight + Style.space(4), shortcutLabel.implicitHeight + Style.space(4))
 
                   Text {
                     textFormat: Text.PlainText
@@ -3819,35 +4202,41 @@ Item {
                     anchors.bottom: parent.bottom
                     visible: modelData.section !== undefined
                     text: modelData.section ? modelData.section : ""
-                    color: Color.accent
+                    color: Commons.Color.accent
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                   }
 
                   Text {
+                    id: shortcutKeys
                     textFormat: Text.PlainText
                     anchors.left: parent.left
-                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.top: parent.top
+                    anchors.topMargin: Style.space(2)
                     visible: modelData.section === undefined
-                    width: Style.space(190)
+                    width: Style.space(220)
+                    wrapMode: Text.Wrap
                     text: modelData.keys ? modelData.keys : ""
-                    color: Color.popups.text
+                    color: Commons.Color.popups.text
                     font.family: Style.font.family
                     font.pixelSize: Style.font.bodySmall
                   }
 
                   Text {
+                    id: shortcutLabel
                     textFormat: Text.PlainText
                     anchors.left: parent.left
-                    anchors.leftMargin: Style.space(196)
+                    anchors.leftMargin: Style.space(228)
                     anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.rightMargin: Style.space(10)
+                    anchors.top: parent.top
+                    anchors.topMargin: Style.space(2)
                     visible: modelData.section === undefined
                     text: modelData.label ? modelData.label : ""
-                    color: Util.alpha(Color.popups.text, 0.65)
+                    color: Util.alpha(Commons.Color.popups.text, 0.65)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.bodySmall
-                    elide: Text.ElideRight
+                    wrapMode: Text.Wrap
                   }
                 }
               }
@@ -3877,8 +4266,8 @@ Item {
                   height: Style.space(28)
                   radius: Style.cornerRadius
                   color: root.settingsSection === modelData.key
-                    ? Util.alpha(Color.accent, 0.18)
-                    : (navHover.hovered ? Util.alpha(Color.foreground, 0.08) : "transparent")
+                    ? Util.alpha(Commons.Color.accent, 0.18)
+                    : (navHover.hovered ? Util.alpha(Commons.Color.foreground, 0.08) : "transparent")
 
                   HoverHandler { id: navHover }
 
@@ -3890,7 +4279,7 @@ Item {
                     anchors.leftMargin: Style.space(10)
                     anchors.rightMargin: Style.space(6)
                     text: modelData.label
-                    color: Color.popups.text
+                    color: Commons.Color.popups.text
                     font.family: Style.font.family
                     font.pixelSize: Style.font.bodySmall
                     elide: Text.ElideRight
@@ -3907,7 +4296,7 @@ Item {
             Rectangle {
               width: Math.max(1, Style.space(1))
               height: parent.height
-              color: Util.alpha(Color.foreground, 0.12)
+              color: Util.alpha(Commons.Color.foreground, 0.12)
             }
 
             Flickable {
@@ -3976,7 +4365,7 @@ Item {
                     width: parent.width
                     visible: root.service ? root.service.filePickerError !== "" : false
                     text: root.service ? root.service.filePickerError : ""
-                    color: Color.urgent
+                    color: Commons.Color.urgent
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     wrapMode: Text.Wrap
@@ -3998,7 +4387,7 @@ Item {
                     textFormat: Text.PlainText
                     width: parent.width
                     text: "Press Enter to save"
-                    color: Util.alpha(Color.popups.text, 0.5)
+                    color: Util.alpha(Commons.Color.popups.text, 0.5)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                   }
@@ -4020,6 +4409,33 @@ Item {
                       checked: root.boolSetting(modelData.key, modelData.fallback !== false)
                       onClicked: root.applySettingNow(modelData.key, !checked)
                     }
+                  }
+
+                  Dropdown {
+                    objectName: "previewSizeSetting"
+                    visible: !root.fullResPreview
+                    width: parent.width
+                    label: "Image preview size"
+                    value: root.textSetting("previewSize", "auto")
+                    options: [
+                      { label: "Automatic, sharp on your screen", value: "auto" },
+                      { label: "1024 px, quickest", value: "1024" },
+                      { label: "2048 px", value: "2048" },
+                      { label: "4096 px, for 4K screens", value: "4096" },
+                      { label: "7680 px, for 8K pictures", value: "7680" }
+                    ]
+                    onChanged: function (v) { root.applySettingNow("previewSize", v) }
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    visible: !root.fullResPreview
+                    text: "The Space preview. Bigger is sharper when you zoom in, takes a few seconds the first time, and is kept in Omafile's cache. Automatic stops at 4096 px."
+                    color: Util.alpha(Commons.Color.popups.text, 0.5)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.Wrap
                   }
 
                   Dropdown {
@@ -4082,7 +4498,7 @@ Item {
                     textFormat: Text.PlainText
                     width: parent.width
                     text: "Currently " + Math.round(root.viewScale * 100) + " percent. Ctrl with plus, minus, zero or the scroll wheel also works."
-                    color: Util.alpha(Color.popups.text, 0.6)
+                    color: Util.alpha(Commons.Color.popups.text, 0.6)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     wrapMode: Text.Wrap
@@ -4112,7 +4528,7 @@ Item {
                     textFormat: Text.PlainText
                     width: parent.width
                     text: "Extra lines under names in grid view. More of them appear as you zoom in."
-                    color: Util.alpha(Color.popups.text, 0.6)
+                    color: Util.alpha(Commons.Color.popups.text, 0.6)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     wrapMode: Text.Wrap
@@ -4184,11 +4600,22 @@ Item {
                     text: "Editor"
                   }
 
-                  EditField {
+                  Dropdown {
+                    objectName: "editorSetting"
                     width: parent.width
+                    showLabel: false
+                    value: root.editorSettingValue
+                    options: root.dialogMode === "settings" ? root.editorSettingOptions() : []
+                    onChanged: function (v) { root.chooseEditorSetting(v) }
+                  }
+
+                  EditField {
+                    objectName: "editorCommandField"
+                    width: parent.width
+                    visible: root.editorSettingValue === "own"
                     text: root.textSetting("editor", "")
-                    placeholderText: "Omarchy default"
-                    onAccepted: root.applySettingNow("editor", text)
+                    placeholderText: "For example code --new-window"
+                    onAccepted: root.saveEditorCommand(text)
                   }
 
                   PanelSectionHeader {
@@ -4198,16 +4625,17 @@ Item {
 
                   EditField {
                     width: parent.width
+                    objectName: "agentField"
                     text: root.textSetting("agent", "")
-                    placeholderText: "Claude Code"
+                    placeholderText: root.dialogMode === "settings" ? root.agentPlaceholder() : ""
                     onAccepted: root.applySettingNow("agent", text)
                   }
 
                   Text {
                     textFormat: Text.PlainText
                     width: parent.width
-                    text: "For example alacritty -e nvim, zeditor or omp. Press Enter to save."
-                    color: Util.alpha(Color.popups.text, 0.5)
+                    text: "Commands such as alacritty -e nvim or omp. Leave the agent empty to follow omarchy default agent. Press Enter to save."
+                    color: Util.alpha(Commons.Color.popups.text, 0.5)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                     wrapMode: Text.Wrap
@@ -4304,7 +4732,7 @@ Item {
                     width: parent.width
                     visible: root.hiddenDriveRows().length === 0
                     text: "No hidden drives"
-                    color: Util.alpha(Color.popups.text, 0.5)
+                    color: Util.alpha(Commons.Color.popups.text, 0.5)
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption
                   }
@@ -4333,7 +4761,7 @@ Item {
               textFormat: Text.PlainText
               width: parent.width
               text: "Address, for example smb://server/share, sftp://user@host or dav://host/path"
-              color: Util.alpha(Color.popups.text, 0.6)
+              color: Util.alpha(Commons.Color.popups.text, 0.6)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               wrapMode: Text.Wrap
@@ -4375,6 +4803,7 @@ Item {
 
             EditField {
               id: passwordField
+              objectName: "passwordField"
               width: parent.width
               visible: !root.connectAnonymous
               placeholderText: "Password"
@@ -4388,9 +4817,114 @@ Item {
               width: parent.width
               visible: root.connectStatus !== ""
               text: root.connectStatus
-              color: root.connectFailed ? Color.urgent : Util.alpha(Color.popups.text, 0.7)
+              color: root.connectFailed ? Commons.Color.urgent : Util.alpha(Commons.Color.popups.text, 0.7)
               font.family: Style.font.family
               font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+          }
+
+          Column {
+            id: editorPickColumn
+            width: parent.width
+            visible: root.dialogMode === "editorpick"
+            spacing: Style.space(6)
+
+            Text {
+              textFormat: Text.PlainText
+              objectName: "editorPickMessage"
+              width: parent.width
+              text: root.editorPickError !== "" ? root.editorPickError
+                : "Pick how Omafile opens files in an editor. It remembers your choice."
+              color: root.editorPickError !== "" ? Commons.Color.urgent : Util.alpha(Commons.Color.popups.text, 0.7)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+
+            Repeater {
+              model: root.dialogMode === "editorpick" ? root.editorPickOptions() : []
+
+              delegate: Rectangle {
+                required property var modelData
+                objectName: "editorPick-" + modelData.value
+                width: editorPickColumn.width
+                height: pickLabels.implicitHeight + Style.space(12)
+                radius: Style.cornerRadius
+                color: root.editorPick === modelData.value
+                  ? Util.alpha(Commons.Color.accent, 0.18)
+                  : (pickHover.hovered ? Util.alpha(Commons.Color.foreground, 0.08) : "transparent")
+
+                HoverHandler { id: pickHover }
+
+                Column {
+                  id: pickLabels
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.leftMargin: Style.space(8)
+                  anchors.rightMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    text: modelData.label
+                    color: Commons.Color.popups.text
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.body
+                    elide: Text.ElideRight
+                  }
+
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    visible: modelData.description !== ""
+                    text: modelData.description
+                    color: Util.alpha(Commons.Color.popups.text, 0.55)
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    elide: Text.ElideRight
+                  }
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  onClicked: root.chooseEditorPick(modelData.value)
+                  onDoubleClicked: {
+                    root.chooseEditorPick(modelData.value)
+                    if (modelData.value !== "own") root.submitEditorPick()
+                  }
+                }
+              }
+            }
+
+            EditField {
+              id: editorCustomField
+              objectName: "editorCustomField"
+              width: parent.width
+              visible: root.dialogMode === "editorpick" && root.editorPick === "own"
+              placeholderText: "For example code --new-window"
+              onAccepted: root.submitEditorPick()
+              Keys.onEscapePressed: root.closeDialog()
+            }
+
+            Toggle {
+              objectName: "editorPickAlso"
+              width: parent.width
+              visible: root.editorPickCanAlso
+              label: "Also make it Omarchy's default editor"
+              description: "Changes it for all of Omarchy, not just Omafile"
+              checked: root.editorPickAlso
+              onClicked: root.editorPickAlso = !root.editorPickAlso
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: "Change it later in Settings, under Commands."
+              color: Util.alpha(Commons.Color.popups.text, 0.5)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
               wrapMode: Text.Wrap
             }
           }
@@ -4404,7 +4938,7 @@ Item {
               textFormat: Text.PlainText
               width: parent.width
               text: "Enter the passphrase for this encrypted drive. It is not stored."
-              color: Util.alpha(Color.popups.text, 0.6)
+              color: Util.alpha(Commons.Color.popups.text, 0.6)
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
               wrapMode: Text.Wrap
@@ -4426,7 +4960,7 @@ Item {
               width: parent.width
               visible: root.unlockStatus !== ""
               text: root.unlockStatus
-              color: root.unlockFailed ? Color.urgent : Util.alpha(Color.popups.text, 0.7)
+              color: root.unlockFailed ? Commons.Color.urgent : Util.alpha(Commons.Color.popups.text, 0.7)
               font.family: Style.font.family
               font.pixelSize: Style.font.bodySmall
               wrapMode: Text.Wrap
@@ -4461,7 +4995,7 @@ Item {
               openerMime: root.propsOpenerMime
               openerHandler: root.propsOpenerHandler
               onOpenerChosen: function (handler) { root.chooseOpener(handler) }
-              onApplied: if (root.dialogPayload) root.refreshPropsInfo(root.dialogPayload.path)
+              onApplied: function (path, settled) { root.refreshPropsInfo(path, settled) }
             }
           }
 
@@ -4474,7 +5008,7 @@ Item {
               textFormat: Text.PlainText
               width: parent.width
               text: root.conflictMessage()
-              color: Color.popups.text
+              color: Commons.Color.popups.text
               font.family: Style.font.family
               font.pixelSize: Style.font.bodySmall
               wrapMode: Text.Wrap
@@ -4483,8 +5017,9 @@ Item {
             Row {
               visible: root.folderConflict
               spacing: Style.space(8)
-              Button { text: "Replace (folders)"; bordered: true; onClicked: root.resolveConflict("overwrite", false) }
-              Button { text: "Merge (recursive)"; bordered: true; onClicked: root.resolveConflict("merge", false) }
+              Button { text: "Merge  M"; bordered: true; onClicked: root.resolveConflict("merge", false) }
+              Button { text: "Replace  R"; bordered: true; onClicked: root.resolveConflict("overwrite", false) }
+              Button { text: "Cancel  Esc"; bordered: true; onClicked: root.resolveConflict("cancel", false) }
             }
 
             Row {
@@ -4509,24 +5044,12 @@ Item {
                 onClicked: root.resolveConflict("skip", root.conflictAll)
               }
 
-              Row {
-                spacing: Style.space(4)
-                CheckBox {
-                  text: "A"
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.bodySmall
-                  palette.windowText: Color.popups.text
-                  palette.highlight: Color.accent
-                  checked: root.conflictAll
-                  onToggled: root.conflictAll = checked
-                }
-                Text {
-                  text: "(do for all)"
-                  textFormat: Text.PlainText
-                  color: Color.popups.text
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                }
+              Button {
+                objectName: "conflictAllButton"
+                text: "For all  A"
+                bordered: true
+                selected: root.conflictAll
+                onClicked: root.conflictAll = !root.conflictAll
               }
             }
           }
@@ -4540,20 +5063,21 @@ Item {
             Button {
               objectName: "dialogConfirmButton"
               enabled: (root.dialogMode !== "openwith" || root.appChoiceReady)
-                && (root.dialogMode !== "unlock" || !root.unlockBusy)
+                && (root.dialogMode !== "unlock" || !root.unlockBusy) && !root.propsApplying
               opacity: enabled ? 1 : 0.4
               text: root.isReadOnlyDialog() ? "Close"
                 : (root.dialogMode === "connect" ? "Connect"
-                  : (root.dialogMode === "unlock" ? "Unlock"
+                  : (root.dialogMode === "unlock" ? "Unlock" : (root.dialogMode === "editorpick" ? "Open"
                     : (root.dialogMode === "openwith" ? "Open"
                       : (root.dialogMode === "compress" ? "Compress"
-                        : (root.dialogMode === "newlink" ? "Create link" : "Confirm")))))
+                        : (root.dialogMode === "newlink" ? "Create link" : "Confirm"))))))
               bordered: true
               onClicked: {
                 if (root.isReadOnlyDialog()) root.closeDialog()
                 else if (root.dialogMode === "openwith") root.chooseApp()
                 else if (root.dialogMode === "connect") root.submitConnect()
                 else if (root.dialogMode === "unlock") root.submitUnlock()
+                else if (root.dialogMode === "editorpick") root.submitEditorPick()
                 else root.submitDialog()
               }
             }
@@ -4624,6 +5148,8 @@ Item {
       { keys: "Alt+Home", label: "Go to your home folder" },
       { keys: "Ctrl+L", label: "Type a path" },
       { keys: "/  or  ~", label: "Type a path, starting from root or home" },
+      { keys: "Arrows", label: "Move the cursor, Shift+Arrows to select as you go" },
+      { keys: "PageUp / PageDown", label: "Move the cursor a page at a time" },
       { keys: "Home / End", label: "First and last item" },
       { keys: "F5 / Ctrl+R", label: "Refresh" },
       { keys: "Ctrl+.", label: "Open a terminal in this folder" },
@@ -4631,9 +5157,10 @@ Item {
       { keys: "Tab", label: "Sidebar, or the other pane when split" },
       { keys: "Shift+Tab", label: "Jump to the sidebar" },
       { keys: "Arrows, Enter", label: "Move and open, once in the sidebar" },
+      { keys: "Ctrl+Up / Ctrl+Down", label: "Move a sidebar row within its section" },
       { keys: "Ctrl+Enter", label: "Open a sidebar place in a new tab" },
       { keys: "Delete", label: "Remove a bookmark or hide a drive, in the sidebar" },
-      { keys: "Escape", label: "Leave the sidebar" },
+      { keys: "Escape / Right", label: "Leave the sidebar" },
       { keys: "Shift+F10 / Menu", label: "Open the context menu on the current item" },
       { keys: "F10", label: "Open the menu for this folder" },
       { section: "Selection" },
@@ -4642,11 +5169,12 @@ Item {
       { keys: "Shift+Click, Shift+Arrows", label: "Select a range" },
       { keys: "Ctrl+A", label: "Select everything" },
       { keys: "Ctrl+Shift+I", label: "Invert the selection" },
-      { keys: "Escape", label: "Clear the selection" },
+      { keys: "Escape", label: "Close search or the filter, then clear the selection" },
       { section: "Files" },
       { keys: "Ctrl+C / Ctrl+X / Ctrl+V", label: "Copy, cut and paste" },
-      { keys: "Ctrl+Z / Ctrl+Shift+Z", label: "Undo and redo" },
+      { keys: "Ctrl+Z / Ctrl+Shift+Z", label: "Undo and redo the last file change" },
       { keys: "F2", label: "Rename" },
+      { keys: "Ctrl+E", label: "Edit a text file in Omafile" },
       { keys: "Ctrl+Shift+N", label: "New folder" },
       { keys: "Ctrl+N", label: "New file" },
       { keys: "Delete", label: "Move to trash, or delete permanently on network shares and inside the trash" },
@@ -4658,6 +5186,7 @@ Item {
       { keys: "Ctrl+W", label: "Close the tab, or the window when it is the last one" },
       { keys: "Ctrl+Shift+T", label: "Reopen the last closed tab" },
       { keys: "Ctrl+PageUp / PageDown", label: "Previous and next tab" },
+      { keys: "Ctrl+Tab / Ctrl+Shift+Tab", label: "Next and previous tab" },
       { keys: "Ctrl+Shift+PageUp / PageDown", label: "Move the tab left or right" },
       { keys: "Alt+1 to Alt+9", label: "Go to that tab" },
       { keys: "Middle click", label: "Open a folder in a new tab" },
@@ -4669,10 +5198,6 @@ Item {
       { keys: "Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4", label: "List, grid, compact and gallery" },
       { keys: "Ctrl+Plus / Ctrl+Minus", label: "Zoom in and out, also Ctrl with the scroll wheel" },
       { keys: "Ctrl+0", label: "Reset the zoom to 100 percent" },
-      { keys: "Space", label: "Preview the item under the cursor" },
-      { keys: "K / P", label: "Play or pause audio, in the preview" },
-      { keys: "Shift+Left / Shift+Right", label: "Skip back or forward 5 seconds, in the preview" },
-      { keys: "M", label: "Mute audio, in the preview" },
       { keys: "Mouse back / forward", label: "Back and forward" },
       { keys: "Ctrl+H", label: "Show hidden files" },
       { keys: "F9 / Ctrl+B", label: "Show or hide the sidebar" },
@@ -4681,8 +5206,35 @@ Item {
       { keys: "Ctrl+Comma", label: "Settings" },
       { keys: "F1 / Ctrl+?", label: "This list" },
       { keys: "Ctrl+Q", label: "Close the window" },
+      { section: "Preview" },
+      { keys: "Space", label: "Open or close the preview of the item under the cursor" },
+      { keys: "Arrows", label: "Previous and next item" },
+      { keys: "Enter", label: "Open the item being previewed" },
+      { keys: "Plus / Minus / 0", label: "Zoom a picture in, out and back to fit" },
+      { keys: "K / P", label: "Play or pause audio" },
+      { keys: "Shift+Left / Shift+Right", label: "Skip back or forward 5 seconds" },
+      { keys: "M", label: "Mute audio" },
+      { keys: "Escape", label: "Close the preview" },
+      { section: "Text editor" },
+      { keys: "Ctrl+S", label: "Save" },
+      { keys: "Ctrl+F", label: "Find" },
+      { keys: "Enter / Shift+Enter", label: "Next and previous match, in the find field" },
+      { keys: "F3 / Shift+F3", label: "Next and previous match" },
+      { keys: "Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y", label: "Undo and redo" },
+      { keys: "Tab / Shift+Tab", label: "Indent and outdent, every selected line at once" },
+      { keys: "PageUp / PageDown", label: "Move a page, Shift+PageUp / PageDown to select" },
+      { keys: "Alt+Z", label: "Turn line wrapping on or off" },
+      { keys: "Escape / Ctrl+W / Ctrl+Q", label: "Close the editor" },
+      { section: "Duplicates" },
+      { keys: "Up / Down", label: "Previous and next group of copies" },
+      { keys: "Left / Right", label: "Previous and next copy to compare" },
+      { keys: "Delete", label: "Move the copy on the right to trash" },
+      { keys: "Escape", label: "Close" },
       { section: "When a file already exists" },
-      { keys: "R / K / S / A", label: "Replace, keep both, skip, skip all" }
+      { keys: "R / K / S", label: "Replace, keep both, skip" },
+      { keys: "A", label: "Do the same for the rest of this job, on or off" },
+      { keys: "M / R", label: "Merge or replace, when the name is a folder on both sides" },
+      { keys: "Escape", label: "Skip this one, or cancel the job when asked about folders" }
     ]
   }
 
@@ -4723,12 +5275,14 @@ Item {
         description: "Files and folders whose name starts with a dot" },
       { key: "sortDirsFirst", label: "Folders first",
         description: "List folders above files whatever the sort order" },
+      { key: "fullResPreview", label: "Full-resolution image previews", fallback: false,
+        description: "Open the original image on demand without caching it" },
       { key: "thumbnails", label: "Previews and thumbnails",
         description: "Show images, video frames and document pages instead of a generic icon" },
-      { key: "fullResPreview", label: "Full-resolution image previews", fallback: false,
-        description: "Preview images at their original size instead of the 1024 px thumbnail" },
       { key: "rememberFolderViews", label: "Remember the view for each folder",
         description: "A folder opens in the view you last picked there. Other folders open in the default view" },
+      { key: "editorAutoSave", label: "Save edited text automatically", fallback: false,
+        description: "The text editor saves a second after you stop typing and when it closes. Apps that reload their config on save, like Hyprland, then apply each change as you type" },
       { key: "extractOnOpen", label: "Extract archives when opened", fallback: false,
         description: "Double click or Enter extracts zip, tar, 7z and rar files next to themselves instead of opening them in your default app" }
     ]
@@ -4786,15 +5340,15 @@ Item {
     var payload = dialogPayload
     if (!payload || !payload.info) return ""
     var info = payload.info
-    if (info.folders) return "Choose how folders are handled"
-    return "\"" + Model.basename(String(info.dest || "")) + "\" already exists in this folder."
+    var exists = "\"" + Model.basename(String(info.dest || "")) + "\" already exists in this folder."
+    if (info.folders) return exists + " Merge adds to it and asks about any file that clashes. Replace deletes it first. This applies to every folder in this job."
+    if (info.destKind === "d") return exists + " Replace deletes that folder and everything in it."
+    return exists
   }
 
   property var pendingConflicts: []
   property double conflictShownMs: 0
   readonly property int conflictKeyDelay: 600
-  property double lastLaunchMs: 0
-  readonly property int launchKeyDelay: 600
 
   function presentConflict(jobId, info) {
     if (dialogMode !== "" || confirm.opened) {
@@ -4803,7 +5357,7 @@ Item {
     }
     conflictShownMs = Date.now()
     conflictAll = false
-    showDialog("conflict", "File exists", "", { jobId: jobId, info: info })
+    showDialog("conflict", info && info.destKind === "d" ? "Folder exists" : "File exists", "", { jobId: jobId, info: info })
   }
 
   function showNextConflict() {

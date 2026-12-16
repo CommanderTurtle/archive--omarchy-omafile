@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "xyzlab.omafile",
   "name": "Omafile",
-  "version": "1.5.2",
+  "version": "1.6.4",
   "author": "xyzlab",
   "license": "MIT",
   "description": "A file manager for Omarchy. Opens as a real window with tabs and dual panes, watches directories live, copies and moves in the background with progress, and puts places, drives, transfers and trash in the bar.",
@@ -35,26 +35,31 @@
       "defaultView": "list",
       "rememberFolderViews": true,
       "extractOnOpen": false,
-      "dropAction": "auto",
-      "viewScale": 1,
-      "terminal": "",
-      "editor": "",
-      "agent": "",
-      "showTransferBadge": true,
-      "glyph": "",
-      "showDrives": true,
-      "thumbnails": true,
-      "gridCaption1": "none",
-      "gridCaption2": "none",
-      "gridCaption3": "none",
-      "windowMode": "window",
-      "trashConfirm": true,
+      "sevenZipEnabled": false,
+      "editorAutoSave": false,
+      "lnkrEnabled": false,
       "lnkrVariant": "v3",
       "lnkrLauncher": "",
       "lnkrLauncherCommand": "",
       "lnkrLinkBase": "",
       "lnkrMakeBase": "",
-      "sevenZipEnabled": false
+      "dropAction": "auto",
+      "viewScale": 1,
+      "terminal": "",
+      "editor": "",
+      "editorChoice": "",
+      "agent": "",
+      "showTransferBadge": true,
+      "glyph": "",
+      "showDrives": true,
+      "thumbnails": true,
+      "fullResPreview": false,
+      "previewSize": "auto",
+      "gridCaption1": "none",
+      "gridCaption2": "none",
+      "gridCaption3": "none",
+      "windowMode": "window",
+      "trashConfirm": true
     },
     "schema": [
       {
@@ -124,6 +129,54 @@
         "defaultValue": true
       },
       {
+        "key": "lnkrEnabled",
+        "type": "boolean",
+        "label": "Show Linkoder actions for files",
+        "defaultValue": false
+      },
+      {
+        "key": "lnkrLauncher",
+        "type": "string",
+        "label": "Linkoder launcher: empty for system default, app:<desktop ID>, or command",
+        "defaultValue": ""
+      },
+      {
+        "key": "lnkrLauncherCommand",
+        "type": "string",
+        "label": "Custom Linkoder executable and flags",
+        "defaultValue": ""
+      },
+      {
+        "key": "lnkrVariant",
+        "type": "string",
+        "label": "Link codec: v1, v2, v3 or v4",
+        "defaultValue": "v3"
+      },
+      {
+        "key": "lnkrLinkBase",
+        "type": "string",
+        "label": "Link viewer URL",
+        "defaultValue": ""
+      },
+      {
+        "key": "lnkrMakeBase",
+        "type": "string",
+        "label": "Make viewer URL",
+        "defaultValue": ""
+      },
+      {
+        "key": "editorAutoSave",
+        "type": "boolean",
+        "label": "Text editor saves automatically",
+        "defaultValue": false
+      },
+      {
+        "key": "sevenZipEnabled",
+        "type": "boolean",
+        "label": "Show 7-Zip archive tools",
+        "defaultValue": false
+      },
+      {
         "key": "extractOnOpen",
         "type": "boolean",
         "label": "Extract archives when opened",
@@ -144,13 +197,19 @@
       {
         "key": "editor",
         "type": "string",
-        "label": "Editor command (empty for Omarchy default)",
+        "label": "Editor command, used when the editor choice is own",
+        "defaultValue": ""
+      },
+      {
+        "key": "editorChoice",
+        "type": "string",
+        "label": "Editor: empty to ask the first time, omarchy, omafile or own",
         "defaultValue": ""
       },
       {
         "key": "agent",
         "type": "string",
-        "label": "Agent command run in a terminal (empty for Claude Code)",
+        "label": "Agent command run in a terminal (empty for the Omarchy default agent, then Claude Code)",
         "defaultValue": ""
       },
       {
@@ -176,6 +235,18 @@
         "type": "boolean",
         "label": "Show image previews and thumbnails for videos and documents",
         "defaultValue": true
+      },
+      {
+        "key": "fullResPreview",
+        "type": "boolean",
+        "label": "Preview original images without caching them",
+        "defaultValue": false
+      },
+      {
+        "key": "previewSize",
+        "type": "string",
+        "label": "Image preview size: auto, 1024, 2048, 4096 or 7680",
+        "defaultValue": "auto"
       },
       {
         "key": "gridCaption1",
@@ -206,24 +277,6 @@
         "type": "boolean",
         "label": "Ask before a right click empties the trash",
         "defaultValue": true
-      },
-      {
-        "key": "lnkrLauncher",
-        "type": "string",
-        "label": "Linkoder launcher: empty for system default, app:<desktop ID>, or command",
-        "defaultValue": ""
-      },
-      {
-        "key": "lnkrLauncherCommand",
-        "type": "string",
-        "label": "Custom Linkoder executable and flags",
-        "defaultValue": ""
-      },
-      {
-        "key": "lnkrVariant",
-        "type": "string",
-        "label": "Ln.kr hashtag variant (v1, v2, v3, v4)",
-        "defaultValue": "v3"
       }
     ]
   }

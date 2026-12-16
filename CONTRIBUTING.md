@@ -24,11 +24,14 @@ The panel is declared `keepLoaded`, so QML changes do **not** hot reload. Run `o
 | `components/PaneView.qml` | One directory pane, list and grid, selection and search |
 | `components/PathBar.qml` | Address bar, breadcrumbs, inline editing, the filter |
 | `components/SidebarPlaces.qml` | Places, bookmarks, drives, network |
+| `components/TextEditorView.qml` | The built in text editor |
+| `components/DuplicatesView.qml` | The duplicate finder and its side by side compare |
 | `components/TabStrip.qml`, `TransferBar.qml`, `PlaceRow.qml` | Small pieces |
 | `bin/omafile-helper` | Python 3 daemon, standard library only. Every filesystem operation happens here |
 | `bin/omafile-filemanager1` | Optional D-Bus service for Show in folder. Needs PyGObject, and is feature detected |
 | `Model.js` | Pure logic: decoding, sorting, filtering, formatting, paths |
 | `Icons.js` | Glyph tables |
+| `EditorEditing.js` | The text editor's typing, undo, indent and find, kept on its own copy of the text |
 | `PROTOCOL.md` | The contract between the shell and the helper |
 | `tests/` | Node tests for the JS modules, unittest for the helper |
 
@@ -55,7 +58,7 @@ qmllint -I /usr/share/omarchy/shell -I . *.qml components/*.qml
 - No em dashes anywhere: code, docs, commit messages. Use a comma, a hyphen, or a full stop.
 - Match the shell: build on `Button`, `TextField`, `Toggle`, `ConfirmDialog`, and `KeyboardPanel`, and take colours, spacing, and fonts from `qs.Commons`. Never hardcode a colour, a size, or a font.
 - The shell is one process for the whole desktop. Nothing may block it. Every filesystem call belongs in the helper, and the helper must answer on a worker thread.
-- The helper is Python standard library only. No third party imports, no `sudo`, no `pkexec`, no `shell=True`. The exceptions are `bin/omafile-filemanager1` and `bin/omafile-portal`, which need PyGObject for D-Bus, and `bin/omafile-portal-setup`, which uses `pkexec` once to install the portal file. They are optional, feature detected, and never on the path of a normal file operation.
+- The helper is Python standard library only. No third party imports, no `sudo`, no `shell=True`. It uses `pkexec` in one place only: an owner or group change your own account cannot make, run as `pkexec chown` with both programs resolved to verified root-owned paths, the checked item handed over as an open handle instead of a path, a `--from` guard, and never a shell. See `SECURITY.md`. The exceptions are `bin/omafile-filemanager1` and `bin/omafile-portal`, which need PyGObject for D-Bus, and `bin/omafile-portal-setup`, which uses `pkexec` once to install the portal file. They are optional, feature detected, and never on the path of a normal file operation.
 - Paths go to the helper as JSON on standard input, never in argv and never through a shell.
 - Keep docs short. Prefer a table to a paragraph. Describe what a thing does, not why.
 

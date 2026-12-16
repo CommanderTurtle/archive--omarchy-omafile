@@ -14,11 +14,9 @@ TREE = ast.parse(SOURCE.read_text(encoding="utf-8"))
 
 
 def helper_functions(*names):
-    # Execute the actual helper definitions with fake OS/time boundaries, also
-    # on hosts without Linux's pwd/grp/inotify. No duplicate watcher algorithm.
     constants = {"PROGRESS_INTERVAL", "WATCH_NAME_LIMIT", "EVENT_FMT", "EVENT_SIZE", "IN_Q_OVERFLOW"}
     nodes = [node for node in TREE.body if (
-        isinstance(node, ast.FunctionDef) and node.name in names) or (
+        isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names) or (
         isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in constants for t in node.targets))]
     namespace = {"struct": struct}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), "exec"), namespace)
@@ -27,7 +25,7 @@ def helper_functions(*names):
 
 class CopyFallbackTests(unittest.TestCase):
     def test_replace_all_for_files_does_not_remove_a_directory_without_asking(self):
-        ns = helper_functions("resolve_conflict", "wait_resolution")
+        ns = helper_functions("resolve_conflict", "ask_conflict", "wait_resolution")
         messages = []
         def choose_skip(message):
             messages.append(message)
@@ -39,7 +37,7 @@ class CopyFallbackTests(unittest.TestCase):
                   classify=lambda *_: ("d", 0, None))
         args = (1, threading.Event(), "/source", "/dest", b"/dest", "ask", {"applyAll": "overwrite"})
         self.assertEqual(ns["resolve_conflict"](*args), "overwrite")
-        self.assertEqual(ns["resolve_conflict"](*args, file_over_folder=True), "skip")
+        self.assertEqual(ns["resolve_conflict"](*args, over_folder=True), "skip")
         self.assertEqual([m["destKind"] for m in messages], ["d"])
 
     def test_short_writes_complete_before_counting_bytes(self):
@@ -146,7 +144,7 @@ class ArchiveProgressTests(unittest.TestCase):
             os=SimpleNamespace(read=lambda *_: next(chunks)), select=SimpleNamespace(select=select),
             time=SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _: None),
             trusted_env=lambda: {}, emit=lambda msg: messages.append((clock[0], msg)),
-            kill_process_group=kill, MAX_CAPTURE_BYTES=65536,
+            kill_process_group=kill, MAX_CAPTURE_BYTES=65536, orphan_guard=lambda: None,
         )
         event = SimpleNamespace(is_set=lambda: cancel and clock[0] >= 0.3)
         result = ns["run_bsdtar"](["bsdtar"], 7, event, 1000, measure)
@@ -176,25 +174,25 @@ class ArchiveProgressTests(unittest.TestCase):
 
 class CopyProgressTests(unittest.TestCase):
     def test_copy_throttle_preserves_absolute_values_and_forced_final_snapshot(self):
-        ns = helper_functions()
-        operation = next(node for node in TREE.body if isinstance(node, ast.FunctionDef) and node.name == "op_copy_move")
-        progress = next(node for node in operation.body if isinstance(node, ast.FunctionDef) and node.name == "emit_progress")
-        exec(compile(ast.Module(body=[progress], type_ignores=[]), str(SOURCE), "exec"), ns)
-        clock = [0.5]
+        ns = helper_functions("CopyJob")
+        clock = [0.0]
         messages = []
-        ns.update(time=SimpleNamespace(monotonic=lambda: clock[0]), last_progress=[0.0], start_time=0.0,
-                  bytes_done=[50], total_bytes=100, files_done=[1], total_files=2, req_id=7, emit=messages.append)
-        ns["emit_progress"]("first.txt")
+        ns.update(time=SimpleNamespace(monotonic=lambda: clock[0]), emit=messages.append)
+        job = ns["CopyJob"](7, threading.Event(), "ask")
+        job.bytes_done, job.total_bytes = 50, 100
+        job.files_done, job.total_files = 1, 2
+        clock[0] = 0.5
+        job.emit_progress("first.txt")
         clock[0] = 0.75
-        ns["bytes_done"][0] = 75
-        ns["emit_progress"]("second.txt")
+        job.bytes_done = 75
+        job.emit_progress("second.txt")
         self.assertEqual(len(messages), 1)
         clock[0] = 1.0
-        ns["bytes_done"][0] = 100
-        ns["files_done"][0] = 2
-        ns["emit_progress"]("second.txt")
+        job.bytes_done = 100
+        job.files_done = 2
+        job.emit_progress("second.txt")
         clock[0] = 1.01
-        ns["emit_progress"]("", force=True)
+        job.emit_progress("", force=True)
         self.assertEqual([m["bytes"] for m in messages], [50, 100, 100])
         self.assertEqual(messages[-1]["files"], 2)
         self.assertEqual(messages[-1]["total"], 100)

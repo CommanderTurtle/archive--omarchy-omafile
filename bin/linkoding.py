@@ -12,12 +12,14 @@ import time
 from urllib.parse import urlsplit
 
 WORKER = Path(__file__).resolve().parent / "linkoding" / "worker.cjs"
-SLOTS = threading.BoundedSemaphore(2)
+WORKERS = 12
+SLOTS = threading.BoundedSemaphore(WORKERS)
 CAP = 1_000_000
 SOURCE_CAP = 4_000_000
 LIMIT = 15
 CPU_LIMIT = 60
-MEMORY_LIMIT = 512 << 20
+DEFAULT_MEMORY_MB = 512
+MAX_MEMORY_MB = 1 << 20
 MEMORY_SIGNS = ("out of memory", "MemoryExhaustion", "Check failed: (result.ptr) != nullptr", "Allocation failed",
                 "Array buffer allocation failed", "Cannot allocate memory")
 OVERSIZE = "!oversize"
@@ -91,11 +93,6 @@ def check_cancelled(event):
 
 
 def trusted_runtime(trusted):
-    for name in ("bun", "node"):
-        try:
-            return trusted(name)
-        except OSError:
-            continue
     owners = {0, os.geteuid()}
     def resolve(path, hops=0):
         if hops > 40 or not path.is_absolute() or ".." in path.parts:
@@ -112,25 +109,54 @@ def trusted_runtime(trusted):
             if info.st_mode & 0o022:
                 return None
         return current if current.is_file() and os.access(current, os.X_OK) else None
-    for folder in os.get_exec_path():
-        for name in ("bun", "node"):
+    def on_path(name):
+        for folder in os.get_exec_path():
             entry = Path(folder) / name
             try:
                 if resolve(entry):
                     return str(entry)
             except OSError:
                 continue
+        return None
+    # One runtime before the next, looked for as a trusted program and then anywhere on PATH.
+    # A machine that runs Bun therefore never hands a file to Node.js, however Node.js or a shim
+    # for it is installed ahead of Bun.
+    for name in ("bun", "node"):
+        try:
+            return trusted(name)
+        except OSError:
+            pass
+        found = on_path(name)
+        if found:
+            return found
     raise ValueError("Install Bun or Node.js to use Linkoder")
 
 
-def confine(parent):
+def memory_boundary(req):
+    """The worker's memory boundary in bytes, or None to leave it unbounded.
+
+    `memoryMB` comes from Settings > Linkoder. Zero or less is unbounded: the worker keeps the
+    limits it always had, CPU and the parent's death, and no cap on memory. Absent or unusable
+    values fall back to Omafile's default, and huge ones to the widest boundary that can be named.
+    """
+    try:
+        megabytes = int(float(req.get("memoryMB", DEFAULT_MEMORY_MB)))
+    except (TypeError, ValueError, OverflowError):
+        megabytes = DEFAULT_MEMORY_MB
+    if megabytes <= 0:
+        return None
+    return min(megabytes, MAX_MEMORY_MB) << 20
+
+
+def confine(parent, memory):
     prctl = LIBC.prctl
     option, kill, zero = ctypes.c_int(PR_SET_PDEATHSIG), ctypes.c_ulong(signal.SIGKILL), ctypes.c_ulong(0)
     limit = (CPU_LIMIT, CPU_LIMIT)
-    memory = (MEMORY_LIMIT, MEMORY_LIMIT)
+    data = (memory, memory) if memory is not None else None
     def setup():
         resource.setrlimit(resource.RLIMIT_CPU, limit)
-        resource.setrlimit(resource.RLIMIT_DATA, memory)
+        if data is not None:
+            resource.setrlimit(resource.RLIMIT_DATA, data)
         if prctl(option, kill, zero, zero, zero) != 0 or os.getppid() != parent:
             os._exit(127)
     return setup
@@ -152,12 +178,13 @@ def encode(req, env, runtime, fd, event):
     make = base(req.get("makeBase"))
     if os.fstat(fd).st_size > SOURCE_CAP:
         raise ValueError("Linkoder only links files up to 4 MB")
+    memory = memory_boundary(req)
     def attempt(flags):
         check_cancelled(event)
         job = dict(flags, path="/proc/self/fd/%d" % fd, name=os.path.basename(req["path"]), makeBase=make)
         with subprocess.Popen([runtime, str(WORKER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, cwd=WORKER.parent, env=env, pass_fds=(fd,),
-                              start_new_session=True, preexec_fn=confine(os.getpid())) as proc:
+                              start_new_session=True, preexec_fn=confine(os.getpid(), memory)) as proc:
             deadline = time.monotonic() + LIMIT
             data = json.dumps(job).encode("ascii")
             try:
@@ -176,15 +203,15 @@ def encode(req, env, runtime, fd, event):
                     stop(proc)
             if proc.returncode:
                 text = err.decode("utf-8", "replace")
-                if any(sign in text for sign in MEMORY_SIGNS):
-                    raise RuntimeError("This file needs more than the 512 MB of memory Linkoder may use")
+                if memory is not None and any(sign in text for sign in MEMORY_SIGNS):
+                    raise RuntimeError("This file needs more than the %d MB of memory Linkoder may use" % (memory >> 20))
                 raise RuntimeError(text.strip()[:1000] or "Encoder failed")
             return output.decode("utf-8").rstrip("\n")
     deadline = time.monotonic() + LIMIT
     while not SLOTS.acquire(timeout=0.25):
         check_cancelled(event)
         if time.monotonic() >= deadline:
-            raise ValueError("Both Linkoder workers are busy; try again")
+            raise ValueError("All %d Linkoder workers are busy; try again" % WORKERS)
     try:
         code, note = dispatch(mode, int(variant[1]), attempt)
     finally:
